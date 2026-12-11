@@ -49,6 +49,8 @@ pub enum UiEvent {
     },
     /// The local user changed what a session's viewer may do.
     SessionPermissions { sid: u32, perms: Permissions },
+    /// A chat message from a session's viewer.
+    Chat { sid: u32, text: String },
     SessionEnded { sid: u32 },
     AuthFailed { sid: u32, ip: String },
     /// Correct one-time password; the local user must accept or deny (AnyDesk-style).
@@ -66,6 +68,8 @@ pub enum HostCommand {
     Respond { sid: u32, accept: bool, perms: Permissions },
     /// Change what a running session's viewer may do (e.g. switch to view-only).
     SetPermissions { sid: u32, perms: Permissions },
+    /// Send a chat message to a session's viewer.
+    Chat { sid: u32, text: String },
 }
 
 /// Which passwords are currently accepted. All share one salt so a single challenge works.
@@ -297,6 +301,13 @@ async fn connection(
                         if let Err(e) = sink.send(text(&m)).await { return e.to_string(); }
                     }
                 }
+                Some(HostCommand::Chat { sid, text: msg }) => {
+                    let active = ctx.active.lock().unwrap().contains(&sid);
+                    if let (true, Some(msg)) = (active, clean_chat(&msg)) {
+                        let m = HostToServer::ToViewer { sid, msg: HostEvent::Chat { text: msg } };
+                        if let Err(e) = sink.send(text(&m)).await { return e.to_string(); }
+                    }
+                }
                 Some(HostCommand::Reconnect) => {
                     let _ = sink.close().await;
                     return "reconnecting".into();
@@ -421,6 +432,11 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                 ViewerInput::SelectMonitor { index } => {
                     let _ = ctx.video.send(VideoCmd::SelectMonitor(index));
                 }
+                ViewerInput::Chat { text } => {
+                    if let Some(text) = clean_chat(&text) {
+                        let _ = ctx.ui.send(UiEvent::Chat { sid, text });
+                    }
+                }
                 other => {
                     let perms = ctx.perms.get(&sid).copied().unwrap_or_default();
                     let allowed = match &other {
@@ -455,6 +471,12 @@ mod tests {
     use super::*;
 
     fn ctx() -> (Ctx, std::sync::mpsc::Receiver<InputCmd>, std::sync::mpsc::Receiver<VideoCmd>) {
+        ctx_with_ui(mpsc::unbounded_channel().0)
+    }
+
+    fn ctx_with_ui(
+        ui: UnboundedSender<UiEvent>,
+    ) -> (Ctx, std::sync::mpsc::Receiver<InputCmd>, std::sync::mpsc::Receiver<VideoCmd>) {
         let (input, input_rx) = std::sync::mpsc::channel();
         let (video, video_rx) = std::sync::mpsc::channel();
         let cfg = HostConfig {
@@ -471,7 +493,7 @@ mod tests {
         let ctx = Ctx {
             auth: Arc::new(Mutex::new(AuthConfig::build(&cfg, Some("pw")))),
             cfg: Arc::new(Mutex::new(cfg)),
-            ui: mpsc::unbounded_channel().0,
+            ui,
             video,
             input,
             shared: Arc::new(Shared::default()),
@@ -530,5 +552,22 @@ mod tests {
         assert_eq!(events(&input), vec!["MouseMove { x: 1, y: 1 }"]);
         set_permissions(&mut ctx, 1, Permissions::VIEW_ONLY);
         assert_eq!(events(&input), vec!["release"]);
+    }
+
+    #[test]
+    fn chat_reaches_the_ui_even_when_view_only() {
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let (mut ctx, input, _video) = ctx_with_ui(ui_tx);
+        accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY);
+        from_viewer(&mut ctx, ViewerInput::Chat { text: "  hello  ".into() });
+        from_viewer(&mut ctx, ViewerInput::Chat { text: "   ".into() });
+        let chats: Vec<_> = std::iter::from_fn(|| ui_rx.try_recv().ok())
+            .filter_map(|e| match e {
+                UiEvent::Chat { sid, text } => Some((sid, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chats, vec![(1, "hello".to_string())]);
+        assert_eq!(events(&input), Vec::<String>::new());
     }
 }

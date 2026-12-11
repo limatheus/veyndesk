@@ -63,6 +63,7 @@ pub enum Request {
         perms: Permissions,
     },
     SetPermissions { sid: u32, perms: Permissions },
+    Chat { sid: u32, text: String },
     DisconnectAll,
     Reconnect,
     Update { settings: Settings },

@@ -87,6 +87,17 @@ pub enum ViewerInput {
     SelectMonitor { index: u32 },
     /// Sends Ctrl+Alt+Del style combos the browser cannot capture.
     SpecialKey { name: String },
+    /// A chat message to the person at the host (allowed in view-only sessions too).
+    Chat { text: String },
+}
+
+/// Longest chat message, in characters; longer ones are cut.
+pub const CHAT_MAX_CHARS: usize = 2000;
+
+/// Trim and cut a chat message to [`CHAT_MAX_CHARS`]; `None` if nothing is left.
+pub fn clean_chat(text: &str) -> Option<String> {
+    let t = text.trim();
+    (!t.is_empty()).then(|| t.chars().take(CHAT_MAX_CHARS).collect())
 }
 
 /// Messages the server sends to a viewer.
@@ -116,6 +127,8 @@ pub enum HostEvent {
     /// What this viewer may do. Sent when the session starts and whenever the local user
     /// changes it. The host enforces it; the viewer only reflects it (e.g. "View only").
     Permissions { control: bool, clipboard: bool },
+    /// A chat message from the person at the host.
+    Chat { text: String },
 }
 
 /// What a session's viewer may do, chosen by the local user (all allowed by default, and
@@ -306,5 +319,12 @@ mod tests {
         assert_eq!(s, r#"{"t":"mouse_move","x":1,"y":2}"#);
         let v: ViewerInput = serde_json::from_str(r#"{"t":"ack","seq":3}"#).unwrap();
         assert_eq!(v, ViewerInput::Ack { seq: 3 });
+    }
+
+    #[test]
+    fn chat_is_trimmed_and_capped() {
+        assert_eq!(clean_chat("  hi \n"), Some("hi".into()));
+        assert_eq!(clean_chat(" \n "), None);
+        assert_eq!(clean_chat(&"é".repeat(CHAT_MAX_CHARS + 5)).unwrap().chars().count(), CHAT_MAX_CHARS);
     }
 }

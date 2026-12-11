@@ -48,6 +48,11 @@
   .setup { border-color: #1e3a8a; background: #0f1a33; }
   .lan { background: #10251a; border: 1px solid #1f5130; border-radius: 10px; padding: 10px 12px; margin-top: 10px; font-size: 13px; user-select: text; }
   .lan b { font-family: ui-monospace, Consolas, monospace; }
+  #chatLog { height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; margin: 12px 0; font-size: 14px; }
+  #chatLog .msg { max-width: 85%; padding: 7px 11px; border-radius: 12px; background: var(--bg); white-space: pre-wrap; word-break: break-word; user-select: text; }
+  #chatLog .msg.me { align-self: flex-end; background: var(--accent); color: #fff; }
+  #chatLog .who { display: block; font-size: 11px; opacity: .7; }
+  .sess .unread { padding: 0 6px; border-radius: 8px; background: #d29922; color: #000; font-size: 11px; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 16px; padding: 22px; width: min(600px, 94vw); max-height: 90vh; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
   .hidden { display: none !important; }
@@ -113,6 +118,12 @@
     <div id="sessions"></div>
   </section>
 </main>
+
+<dialog id="chatDlg">
+  <div class="row"><h2 style="margin:0;font-size:18px" class="grow" id="chatTitle"></h2><button class="ghost" id="chatClose" data-i18n="settings.close">Close</button></div>
+  <div id="chatLog" role="log" aria-live="polite"></div>
+  <form id="chatForm" class="row"><input id="chatInput" type="text" maxlength="2000" autocomplete="off" class="grow" data-i18n-ph="chat.ph" placeholder="Message"><button class="ok-btn" type="submit" data-i18n="chat.send">Send</button></form>
+</dialog>
 
 <dialog id="approve">
   <h2 style="margin:0 0 6px;font-size:18px" data-i18n="approve.title">Incoming connection</h2>
@@ -208,6 +219,12 @@ const I18N = {
     "perm.control": "Control mouse and keyboard",
     "perm.clipboard": "Clipboard",
     "perm.view_only": "view only",
+    "chat.open": "Chat",
+    "chat.title": "Chat with #{sid} ({ip})",
+    "chat.ph": "Message",
+    "chat.send": "Send",
+    "chat.me": "You",
+    "chat.them": "Them",
     "settings.title": "Settings",
     "settings.close": "Close",
     "settings.server": "Server",
@@ -288,6 +305,12 @@ const I18N = {
     "perm.control": "Fare ve klavyeyi kontrol",
     "perm.clipboard": "Pano",
     "perm.view_only": "yalnızca izleme",
+    "chat.open": "Sohbet",
+    "chat.title": "#{sid} ({ip}) ile sohbet",
+    "chat.ph": "Mesaj",
+    "chat.send": "Gönder",
+    "chat.me": "Siz",
+    "chat.them": "Karşı taraf",
     "settings.title": "Ayarlar",
     "settings.close": "Kapat",
     "settings.server": "Sunucu",
@@ -454,7 +477,12 @@ function renderSessions() {
     const d = document.createElement("div"); d.className = "sess";
     d.innerHTML = `<span class="live"></span><span class="grow"></span>
       <label class="check" style="margin:0"><input type="checkbox" data-p="control"> <span></span></label>
-      <label class="check" style="margin:0"><input type="checkbox" data-p="clipboard"> <span></span></label>`;
+      <label class="check" style="margin:0"><input type="checkbox" data-p="clipboard"> <span></span></label>
+      <button class="ghost chat-btn"></button>`;
+    const cb = d.querySelector(".chat-btn");
+    cb.textContent = i18n.t("chat.open");
+    if (s.unread) { const u = document.createElement("span"); u.className = "unread"; u.textContent = s.unread; cb.append(" ", u); }
+    cb.onclick = () => openChat(sid);
     d.querySelector(".live").textContent = i18n.t("sessions.live");
     d.querySelector(".grow").textContent = i18n.t("sessions.entry", { sid, ip: s.ip });
     // Change what this viewer may do, live (the host enforces it).
@@ -476,6 +504,37 @@ function renderRecent() {
     b.onclick = () => connectTo(id); $("recent").appendChild(b);
   }
 }
+// ---------------------------------------------------------------- chat
+let chatSid = null;
+function openChat(sid) {
+  const s = sessions.get(sid); if (!s) return;
+  chatSid = sid; s.unread = 0; renderSessions(); renderChat();
+  if (!$("chatDlg").open) $("chatDlg").showModal();
+  $("chatInput").focus();
+}
+function renderChat() {
+  const s = sessions.get(chatSid); if (!s) return;
+  $("chatTitle").textContent = i18n.t("chat.title", { sid: chatSid, ip: s.ip });
+  $("chatLog").innerHTML = "";
+  for (const m of s.chat) {
+    const d = document.createElement("div"); d.className = "msg" + (m.me ? " me" : "");
+    const who = document.createElement("span"); who.className = "who";
+    who.textContent = `${i18n.t(m.me ? "chat.me" : "chat.them")} · ${m.at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    d.append(who, document.createTextNode(m.text));
+    $("chatLog").appendChild(d);
+  }
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+$("chatClose").onclick = () => { chatSid = null; $("chatDlg").close(); };
+$("chatDlg").addEventListener("close", () => { chatSid = null; nextApproval(); });
+$("chatForm").onsubmit = (e) => {
+  e.preventDefault();
+  const s = sessions.get(chatSid), text = $("chatInput").value.trim();
+  if (!s || !text) return;
+  invoke("send_chat", { sid: chatSid, text });
+  s.chat.push({ me: true, text, at: new Date() }); $("chatInput").value = ""; renderChat();
+};
+
 function nextApproval() {
   if ($("approve").open || !approvals.length) return;
   const a = approvals[0];
@@ -499,10 +558,17 @@ listen("host-event", ({ payload: e }) => {
     case "connecting": setStatus("Connecting…"); break;
     case "disconnected": setStatus("Offline: " + e.reason); sessions.clear(); renderSessions(); break;
     case "approval_request": approvals.push(e); nextApproval(); break;
-    case "session_started": sessions.set(e.sid, { ip: e.ip, perms: e.perms || { control: true, clipboard: true } }); renderSessions(); break;
+    case "session_started": sessions.set(e.sid, { ip: e.ip, perms: e.perms || { control: true, clipboard: true }, chat: [], unread: 0 }); renderSessions(); break;
+    case "chat": {
+      const s = sessions.get(e.sid); if (!s) break;
+      s.chat.push({ me: false, text: e.text, at: new Date() });
+      if (chatSid === e.sid) renderChat(); else { s.unread++; renderSessions(); if (!$("chatDlg").open && !$("approve").open) openChat(e.sid); }
+      break;
+    }
     case "session_permissions": { const s = sessions.get(e.sid); if (s) { s.perms = e.perms; renderSessions(); } break; }
     case "session_ended": {
       sessions.delete(e.sid); renderSessions();
+      if (chatSid === e.sid) { chatSid = null; $("chatDlg").close(); }
       const idx = approvals.findIndex(a => a.sid === e.sid);
       if (idx === 0 && $("approve").open) { approvals.shift(); $("approve").close(); nextApproval(); }
       else if (idx > 0) approvals.splice(idx, 1);

@@ -142,7 +142,11 @@ fn input_loop(
                     }
                     ViewerInput::SpecialKey { name } => special(en, &name),
                     // Video-related messages are routed to the video thread, not here.
-                    ViewerInput::Ack { .. } | ViewerInput::Refresh | ViewerInput::SelectMonitor { .. } => Ok(()),
+                    // Video-related and chat messages are handled elsewhere.
+                    ViewerInput::Ack { .. }
+                    | ViewerInput::Refresh
+                    | ViewerInput::SelectMonitor { .. }
+                    | ViewerInput::Chat { .. } => Ok(()),
                 };
                 if let Err(e) = r {
                     debug!("input error: {e}");

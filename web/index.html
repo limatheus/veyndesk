@@ -64,6 +64,14 @@
   #overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 20px; width: min(480px, 92vw); }
   dialog::backdrop { background: rgba(0,0,0,.5); }
+  #chatDlg { position: fixed; inset: auto 16px 16px auto; margin: 0; width: min(360px, 92vw); padding: 12px; z-index: 20; }
+  #chatLog { height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; margin: 8px 0; font-size: 13px; }
+  #chatLog .chat-msg { max-width: 85%; padding: 6px 10px; border-radius: 10px; background: var(--bg); white-space: pre-wrap; word-break: break-word; user-select: text; }
+  #chatLog .chat-msg.me { align-self: flex-end; background: #1f3a5f; }
+  #chatLog .who { display: block; font-size: 11px; color: var(--muted); }
+  #chatForm { display: flex; gap: 6px; }
+  #chatForm input { flex: 1; min-width: 0; }
+  #bChat .n { margin-left: 4px; padding: 0 6px; border-radius: 8px; background: #d29922; color: #000; font-size: 11px; }
   dialog textarea { width: 100%; min-height: 140px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
   .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
   @media (max-width: 640px) { #stats { display: none; } .card { padding: 22px; } }
@@ -112,6 +120,7 @@
       <option value="win_r" data-i18n="keys.run">Run…</option>
       <option value="print_screen" data-i18n="keys.print_screen">Print Screen</option>
     </select>
+    <button class="tb" id="bChat"><span data-i18n="viewer.chat">Chat</span><span class="n hidden" id="chatUnread"></span></button>
     <button class="tb" id="bClip" data-i18n-title="viewer.clip_title" title="Send text / clipboard to remote" data-i18n="viewer.clip">Clipboard</button>
     <button class="tb" id="bRefresh" data-i18n-title="viewer.refresh_title" title="Repaint full screen" data-i18n="viewer.refresh">Refresh</button>
     <button class="tb danger" id="bClose" data-i18n="viewer.disconnect">Disconnect</button>
@@ -135,6 +144,11 @@
     <button class="tb" id="clipSend" data-i18n="clip.set">Set remote clipboard</button>
     <button class="tb" id="clipClose" data-i18n="clip.close">Close</button>
   </div>
+</dialog>
+<dialog id="chatDlg" aria-labelledby="chatTitle">
+  <div class="row" style="margin:0;align-items:center"><strong id="chatTitle" style="flex:1" data-i18n="chat.title">Chat</strong><button class="tb" id="chatClose" data-i18n="clip.close">Close</button></div>
+  <div id="chatLog" role="log" aria-live="polite"></div>
+  <form id="chatForm"><input id="chatInput" type="text" maxlength="2000" autocomplete="off" data-i18n-ph="chat.ph" placeholder="Message"><button class="tb" type="submit" data-i18n="chat.send">Send</button></form>
 </dialog>
 <div id="toast" class="hidden"></div>
 
@@ -221,6 +235,13 @@ const I18N = {
     "keys.run": "Run…",
     "keys.print_screen": "Print Screen",
     "viewer.clip": "Clipboard",
+    "viewer.chat": "Chat",
+    "chat.title": "Chat with the remote computer",
+    "chat.ph": "Message",
+    "chat.send": "Send",
+    "chat.me": "You",
+    "chat.them": "Remote",
+    "toast.chat": "Message: {text}",
     "viewer.clip_title": "Send text / clipboard to remote",
     "viewer.refresh": "Refresh",
     "viewer.refresh_title": "Repaint full screen",
@@ -283,6 +304,13 @@ const I18N = {
     "keys.run": "Çalıştır…",
     "keys.print_screen": "Print Screen",
     "viewer.clip": "Pano",
+    "viewer.chat": "Sohbet",
+    "chat.title": "Uzak bilgisayarla sohbet",
+    "chat.ph": "Mesaj",
+    "chat.send": "Gönder",
+    "chat.me": "Siz",
+    "chat.them": "Uzak",
+    "toast.chat": "Mesaj: {text}",
     "viewer.clip_title": "Metni / panoyu karşı tarafa gönder",
     "viewer.refresh": "Yenile",
     "viewer.refresh_title": "Tüm ekranı yeniden çiz",
@@ -519,6 +547,7 @@ function onControl(m, password) {
       $("overlay").classList.remove("hidden");
       $("blocked").classList.add("hidden");
       renderPerms(); // full control until the host says otherwise (older hosts never do)
+      $("chatLog").innerHTML = ""; $("chatDlg").close(); renderUnread();
       if (store.get("veyndesk.fit", true)) $("stage").classList.add("fit"); else $("stage").classList.remove("fit");
       canvas.focus();
       break;
@@ -543,6 +572,10 @@ function onHostEvent(e) {
     if (had && had.control !== e.control) toast(i18n.t(e.control ? "toast.control_on" : "toast.view_only"));
     if (!e.control) S.held.clear(); // the host already released them
     renderPerms();
+  }
+  else if (e.t === "chat") {
+    addChat(e.text, false);
+    if (!$("chatDlg").open) { S.unread = (S.unread || 0) + 1; renderUnread(); toast(i18n.t("toast.chat", { text: e.text.slice(0, 80) })); }
   }
   else if (e.t === "clipboard") {
     S.remoteClip = e.text;
@@ -671,7 +704,8 @@ canvas.addEventListener("touchend", (e) => {
 function keyHandler(down) {
   return (e) => {
     if (!S || !S.connected || $("clipDlg").open) return;
-    if (document.activeElement && document.activeElement.tagName === "SELECT") return;
+    // Typing in the chat box (or any field) stays local.
+    if (document.activeElement && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     e.preventDefault();
     if (!e.code) return;
     if (down) S.held.add(e.code); else S.held.delete(e.code);
@@ -703,6 +737,28 @@ $("bFull").onclick = () => {
 };
 $("bKeys").onchange = (e) => { if (e.target.value) send({ t: "special_key", name: e.target.value }); e.target.value = ""; canvas.focus(); };
 $("bMon").onchange = (e) => { send({ t: "select_monitor", index: Number(e.target.value) }); canvas.focus(); };
+// ---------------------------------------------------------------- chat
+function addChat(text, me) {
+  const d = document.createElement("div"); d.className = "chat-msg" + (me ? " me" : "");
+  const who = document.createElement("span"); who.className = "who";
+  who.textContent = `${i18n.t(me ? "chat.me" : "chat.them")} · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  d.append(who, document.createTextNode(text));
+  $("chatLog").appendChild(d); $("chatLog").scrollTop = $("chatLog").scrollHeight;
+}
+function renderUnread() {
+  const n = (S && S.unread) || 0;
+  $("chatUnread").textContent = n; $("chatUnread").classList.toggle("hidden", !n);
+}
+$("bChat").onclick = () => {
+  if ($("chatDlg").open) { $("chatDlg").close(); canvas.focus(); return; }
+  $("chatDlg").show(); S.unread = 0; renderUnread(); $("chatInput").focus();
+};
+$("chatClose").onclick = () => { $("chatDlg").close(); canvas.focus(); };
+$("chatForm").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("chatInput").value.trim(); if (!text) return;
+  send({ t: "chat", text }); addChat(text, true); $("chatInput").value = "";
+};
 $("bClip").onclick = async () => {
   try { if (navigator.clipboard) { const t = await navigator.clipboard.readText(); if (t) $("clipText").value = t; } } catch {}
   $("clipDlg").showModal();

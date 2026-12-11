@@ -2,7 +2,7 @@
 //! VEYNDESK_TEST_PATTERN=1 cargo run -p veyndesk-host --example approval_demo -- http://127.0.0.1:8080 <password>
 //!
 //! With VEYNDESK_TEST_VIEW_ONLY=1 sessions are accepted as view-only, then given full control
-//! 10 s later (exercises per-session permissions).
+//! 10 s later (exercises per-session permissions). Chat messages are echoed back.
 use std::sync::{Arc, Mutex};
 use veyndesk_host::{config::HostConfig, AuthConfig, HostCommand, UiEvent};
 use veyndesk_protocol::Permissions;
@@ -22,6 +22,9 @@ async fn main() {
     let mut n = 0;
     while let Some(ev) = ui_rx.recv().await {
         println!("{ev:?}");
+        if let UiEvent::Chat { sid, text } = &ev {
+            let _ = cmd_tx.send(HostCommand::Chat { sid: *sid, text: format!("echo: {text}") });
+        }
         if let UiEvent::ApprovalRequest { sid, .. } = ev {
             n += 1;
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;

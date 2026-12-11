@@ -108,6 +108,10 @@ impl Worker {
                 let _ = self.cmd.send(HostCommand::SetPermissions { sid, perms });
                 ok(serde_json::Value::Null)
             }
+            Request::Chat { sid, text } => {
+                let _ = self.cmd.send(HostCommand::Chat { sid, text });
+                ok(serde_json::Value::Null)
+            }
             Request::DisconnectAll => {
                 let _ = self.cmd.send(HostCommand::DisconnectAll);
                 ok(serde_json::Value::Null)

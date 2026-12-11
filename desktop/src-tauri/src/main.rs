@@ -112,6 +112,7 @@ fn host_to_request(c: HostCommand) -> Request {
         HostCommand::Reconnect => Request::Reconnect,
         HostCommand::Respond { sid, accept, perms } => Request::Respond { sid, accept, perms },
         HostCommand::SetPermissions { sid, perms } => Request::SetPermissions { sid, perms },
+        HostCommand::Chat { sid, text } => Request::Chat { sid, text },
     }
 }
 
@@ -373,6 +374,11 @@ fn set_permissions(state: State<'_, AppState>, sid: u32, perms: Permissions) {
 }
 
 #[tauri::command]
+fn send_chat(state: State<'_, AppState>, sid: u32, text: String) {
+    let _ = state.cmd.send(HostCommand::Chat { sid, text });
+}
+
+#[tauri::command]
 fn disconnect_all(state: State<'_, AppState>) {
     let _ = state.cmd.send(HostCommand::DisconnectAll);
 }
@@ -521,6 +527,7 @@ fn main() {
             set_permanent_password,
             respond,
             set_permissions,
+            send_chat,
             disconnect_all,
             discover_servers,
             p2p_signal,
@@ -648,6 +655,16 @@ fn main() {
                         }
                         UiEvent::Connecting { .. } => *status.lock().unwrap() = "Connecting…".into(),
                         UiEvent::Disconnected { reason } => *status.lock().unwrap() = format!("Offline: {reason}"),
+                        UiEvent::Chat { .. } => {
+                            // Show the message without stealing focus from what the user is doing.
+                            if let Some(w) = handle.get_webview_window("main") {
+                                if !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false) {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                }
+                                let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+                            }
+                        }
                         UiEvent::ApprovalRequest { .. } => {
                             // Pop the window to the front so the user sees the prompt.
                             if let Some(w) = handle.get_webview_window("main") {
