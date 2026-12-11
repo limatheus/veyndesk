@@ -61,6 +61,10 @@
     box-shadow: 0 10px 30px rgba(0,0,0,.4); }
   #blocked { flex: none; padding: 8px 16px; text-align: center; font-size: 13px; background: #3d2e00; color: #f2cc60;
     border-bottom: 1px solid #6e5400; }
+  #blocked.secure { padding: 14px 20px; font-size: 15px; line-height: 1.45; }
+  #blocked.secure b { display: block; font-size: 16px; margin-bottom: 2px; }
+  #lost { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; font-size: 14px; display: flex; gap: 10px; align-items: center; }
+  #lost .grow { flex: 1; }
   #overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 20px; width: min(480px, 92vw); }
   dialog::backdrop { background: rgba(0,0,0,.5); }
@@ -103,6 +107,9 @@
       <button class="btn full" id="go" type="submit" data-i18n="home.connect">Connect</button>
       <div class="msg" id="msg"></div>
     </form>
+    <div id="lost" class="hidden" role="status" aria-live="polite"><span class="grow" id="lostText"></span>
+      <button type="button" class="tb" id="lostCancel" data-i18n="lost.cancel">Cancel</button>
+      <button type="button" class="tb" id="lostRetry" data-i18n="lost.retry">Reconnect</button></div>
     <div class="recent" id="recent"></div>
     <div class="foot"><span id="ver">Protocol v1</span>
       <span class="foot-lang"><select id="langSel" aria-label="Language"><option value="en">English</option><option value="tr">Türkçe</option></select>
@@ -266,7 +273,14 @@ const I18N = {
     "viewer.refresh_title": "Repaint full screen",
     "viewer.disconnect": "Disconnect",
     "viewer.waiting": "Waiting for first frame…",
-    "viewer.blocked_secure": "The remote computer is showing an administrator prompt or the lock screen. Veyndesk can't see or control that screen yet — someone at the remote computer must answer it. The image will resume afterwards.",
+    "viewer.blocked_secure_title": "The remote computer is showing an administrator prompt or the lock screen.",
+    "viewer.blocked_secure": "Someone at the remote computer must answer it; the image will resume afterwards. To see and answer these screens yourself, reinstall Veyndesk there with unattended access turned on.",
+    "lost.reconnecting": "Connection to {name} lost. Reconnecting in {s} s… (attempt {n} of {max})",
+    "lost.trying": "Reconnecting to {name}…",
+    "lost.gave_up": "Connection to {name} lost.",
+    "lost.closed": "{name}: {reason}",
+    "lost.cancel": "Cancel",
+    "lost.retry": "Reconnect",
     "viewer.blocked_capture": "The remote screen can't be captured right now. Showing the last image; it will resume automatically.",
     "viewer.view_only": "View only",
     "viewer.no_clipboard": "Clipboard off",
@@ -345,7 +359,14 @@ const I18N = {
     "viewer.refresh_title": "Tüm ekranı yeniden çiz",
     "viewer.disconnect": "Bağlantıyı kes",
     "viewer.waiting": "İlk kare bekleniyor…",
-    "viewer.blocked_secure": "Uzak bilgisayarda yönetici izni penceresi veya kilit ekranı açık. Veyndesk bu ekranı henüz göremez ve kontrol edemez — uzak bilgisayardaki biri yanıtlamalı. Ardından görüntü devam edecek.",
+    "viewer.blocked_secure_title": "Uzak bilgisayarda yönetici izni penceresi veya kilit ekranı açık.",
+    "viewer.blocked_secure": "Uzak bilgisayardaki biri yanıtlamalı; ardından görüntü devam edecek. Bu ekranları kendiniz görüp yanıtlamak için Veyndesk'i orada gözetimsiz erişim açık olarak yeniden kurun.",
+    "lost.reconnecting": "{name} bağlantısı koptu. {s} sn içinde yeniden bağlanılıyor… (deneme {n}/{max})",
+    "lost.trying": "{name} bilgisayarına yeniden bağlanılıyor…",
+    "lost.gave_up": "{name} bağlantısı koptu.",
+    "lost.closed": "{name}: {reason}",
+    "lost.cancel": "İptal",
+    "lost.retry": "Yeniden bağlan",
     "viewer.blocked_capture": "Uzak ekran şu anda yakalanamıyor. Son görüntü gösteriliyor; otomatik olarak devam edecek.",
     "viewer.view_only": "Yalnızca izleme",
     "viewer.no_clipboard": "Pano kapalı",
@@ -440,8 +461,56 @@ $("form").addEventListener("submit", (e) => {
   const id = $("pid").value.replace(/\D/g, "");
   const pw = $("pw").value;
   if (id.length < 6) { $("msg").textContent = i18n.t("err.enter_id"); return; }
+  stopRetry();
   connect(id, pw);
 });
+
+// ---------------------------------------------------------------- lost connection
+// Only a dropped network connection is retried, a few times: the host counts wrong passwords
+// for everyone, and with approval on each attempt asks the person there again. A session the
+// host ended (or refused) is never retried automatically. The password stays in memory only.
+const RETRY_DELAYS = [2, 5, 10];
+let retry = null; // { id, password, name, n, timer, tick }
+function stopRetry() {
+  if (retry) { clearInterval(retry.tick); clearTimeout(retry.timer); }
+  retry = null; $("lost").classList.add("hidden");
+}
+function showLost(text, canRetry, counting) {
+  $("lostText").textContent = text;
+  $("lostRetry").classList.toggle("hidden", !canRetry || counting);
+  $("lostCancel").classList.toggle("hidden", !counting);
+  $("lost").classList.remove("hidden");
+}
+function lostName(r) { return r.name || fmtId(r.id); }
+function scheduleRetry() {
+  const r = retry;
+  if (r.n >= RETRY_DELAYS.length) { showLost(i18n.t("lost.gave_up", { name: lostName(r) }), true, false); return; }
+  let left = RETRY_DELAYS[r.n]; r.n++;
+  const draw = () => showLost(i18n.t("lost.reconnecting", { name: lostName(r), s: left, n: r.n, max: RETRY_DELAYS.length }), true, true);
+  draw();
+  r.tick = setInterval(() => { left = Math.max(0, left - 1); draw(); }, 1000);
+  r.timer = setTimeout(() => { clearInterval(r.tick); retryNow(); }, left * 1000);
+}
+function retryNow() {
+  const r = retry; if (!r) return;
+  clearInterval(r.tick); clearTimeout(r.timer);
+  showLost(i18n.t("lost.trying", { name: lostName(r) }), false, false);
+  connect(r.id, r.password);
+}
+/// The session ended. `reason`: why the host / server closed it (none for a network drop).
+function onSessionLost(id, password, name, reason) {
+  const transport = !reason || reason === "Partner went offline"; // the host may come back
+  if (!retry) retry = { id, password, name, n: 0 };
+  if (transport) scheduleRetry();
+  else showLost(i18n.t("lost.closed", { name: name || fmtId(id), reason: tReason(reason) }), true, false);
+}
+$("lostCancel").onclick = () => {
+  if (!retry) return;
+  clearInterval(retry.tick); clearTimeout(retry.timer);
+  retry.n = RETRY_DELAYS.length;
+  showLost(i18n.t("lost.gave_up", { name: lostName(retry) }), true, false);
+};
+$("lostRetry").onclick = () => { if (retry) { retry.n = 0; retryNow(); } };
 
 // ---------------------------------------------------------------- session
 const canvas = $("screen");
@@ -529,9 +598,14 @@ function connect(id, password, viaServer) {
       $("go").textContent = i18n.t("conn.relay");
       connect(id, password, true); return;
     }
+    const closed = S && S.closedReason, byUser = S && S.byUser, name = S && S.name;
+    const refused = !!$("msg").textContent && !(S && S.notYet);
     resetHome();
-    if (wasConnected) toast(i18n.t("toast.disconnected"));
-    else if (!$("msg").textContent) {
+    if (byUser) { stopRetry(); return; }
+    if (wasConnected) { onSessionLost(id, password, name, closed); return; }
+    if (retry && !refused) { scheduleRetry(); return; } // still unreachable: next attempt
+    if (retry) stopRetry(); // refused this time (declined, wrong password…): the reason shows below the form
+    if (!refused) {
       const reason = tReason(ev && ev.reason);
       $("msg").textContent = reason ||
         i18n.t("err.server_unreachable", { url: wsUrl().replace(/^ws/, "http").replace("/ws/viewer", "") });
@@ -569,6 +643,7 @@ function onControl(m, password) {
     }
     case "accepted": {
       S.connected = true; S.name = m.name;
+      stopRetry();
       const recent = store.get("veyndesk.recent", []).filter(r => r.id !== S.id);
       recent.unshift({ id: S.id, name: m.name }); store.set("veyndesk.recent", recent.slice(0, 6));
       $("vtitle").textContent = `${m.name} · ${fmtId(S.id)}`;
@@ -583,8 +658,15 @@ function onControl(m, password) {
       break;
     }
     case "rejected": $("msg").textContent = tReason(m.reason); ws.close(); break;
-    case "error": $("msg").textContent = tReason(m.message); if (S && S.connected) toast(tReason(m.message)); ws.close(); break;
-    case "closed": toast(tReason(m.reason)); break;
+    case "error":
+      if (S && S.connected) S.closedReason = S.closedReason || m.message || "error";
+      // While reconnecting, a host that hasn't registered again yet is "not yet", not a refusal.
+      else if (retry && /^Partner not found/.test(m.message || "")) S.notYet = true;
+      else $("msg").textContent = tReason(m.message);
+      ws.close(); break;
+    // The server doesn't always close the socket after this: close it so the viewer doesn't sit
+    // on a frozen image (and a later "Authentication timed out" can't replace the reason).
+    case "closed": if (S) S.closedReason = m.reason || "closed"; ws.close(); break;
     case "host": onHostEvent(m.msg); break;
   }
 }
@@ -592,8 +674,11 @@ function onControl(m, password) {
 function onHostEvent(e) {
   if (e.t === "stats") S.hostStats = e;
   else if (e.t === "blocked") {
-    const b = $("blocked");
-    b.textContent = i18n.t(e.reason === "secure_desktop" ? "viewer.blocked_secure" : "viewer.blocked_capture");
+    const b = $("blocked"), secure = e.reason === "secure_desktop";
+    b.textContent = "";
+    if (secure) { const t = document.createElement("b"); t.textContent = i18n.t("viewer.blocked_secure_title"); b.appendChild(t); }
+    b.append(i18n.t(secure ? "viewer.blocked_secure" : "viewer.blocked_capture"));
+    b.classList.toggle("secure", secure);
     b.classList.toggle("hidden", !e.active);
   }
   else if (e.t === "permissions") {
@@ -754,7 +839,7 @@ function releaseAll() {
 window.addEventListener("blur", releaseAll);
 
 // ---------------------------------------------------------------- toolbar
-$("bClose").onclick = () => { if (ws) ws.close(); };
+$("bClose").onclick = () => { if (S) S.byUser = true; if (ws) ws.close(); };
 $("bRefresh").onclick = () => { send({ t: "refresh" }); canvas.focus(); };
 $("bFit").onclick = () => {
   const fit = $("stage").classList.toggle("fit"); store.set("veyndesk.fit", fit); layout(); canvas.focus();
