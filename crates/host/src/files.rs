@@ -1,6 +1,10 @@
 //! Files sent by a viewer: written to `<name>.part` in the user's Downloads folder, renamed
 //! to a free name once complete. Never overwrites anything; partial files are removed when a
 //! transfer fails, is cancelled or its session ends.
+//!
+//! In the Windows service the host runs as SYSTEM: every path operation then runs inside the
+//! user context set with [`set_user_context`] (impersonating the signed-in user), so a viewer
+//! can only write where that user could.
 
 use base64::Engine as _;
 use std::collections::HashMap;
@@ -12,6 +16,18 @@ use veyndesk_protocol::{FILE_CHUNK, FILE_MAX_SIZE};
 
 type DirProvider = Box<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 static DOWNLOAD_DIR: OnceLock<DirProvider> = OnceLock::new();
+type UserContext = Box<dyn Fn() -> Result<Box<dyn std::any::Any>, String> + Send + Sync>;
+static USER_CONTEXT: OnceLock<UserContext> = OnceLock::new();
+
+/// Runs file operations as another user: `f` starts it and returns a guard that ends it when
+/// dropped (on the same thread; nothing here awaits while holding it).
+pub fn set_user_context(f: impl Fn() -> Result<Box<dyn std::any::Any>, String> + Send + Sync + 'static) {
+    let _ = USER_CONTEXT.set(Box::new(f));
+}
+
+fn as_user() -> Result<Option<Box<dyn std::any::Any>>, String> {
+    USER_CONTEXT.get().map(|f| f()).transpose()
+}
 
 /// Where received files go. Set by the Windows service worker (which runs as SYSTEM) to the
 /// signed-in user's Downloads folder; `None` refuses files (e.g. nobody is signed in).
@@ -57,7 +73,9 @@ impl Transfers {
             return Err("file_too_big".into());
         }
         let name = safe_name(name);
+        // Resolve the folder first: finding the user's Downloads needs SYSTEM's own rights.
         let dir = download_dir().ok_or("no_download_dir")?;
+        let _user = as_user()?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let part = free_path(&dir, &format!("{name}.part"));
         let file = File::create_new(&part).map_err(|e| e.to_string())?;
@@ -89,6 +107,13 @@ impl Transfers {
     /// Checks the size and moves the file to its final name.
     pub fn end(&mut self, sid: u32, id: u32) -> Result<Saved, String> {
         let mut t = self.map.remove(&(sid, id)).ok_or("unknown file")?;
+        let _user = match as_user() {
+            Ok(u) => u,
+            Err(e) => {
+                drop(t.file); // the .part stays: we may not delete as SYSTEM in the user's folder
+                return Err(e);
+            }
+        };
         if t.received != t.size {
             let _ = std::fs::remove_file(&t.part);
             return Err(format!("incomplete: {} of {} bytes", t.received, t.size));
@@ -111,7 +136,9 @@ impl Transfers {
     pub fn cancel(&mut self, sid: u32, id: u32) {
         if let Some(t) = self.map.remove(&(sid, id)) {
             drop(t.file);
-            let _ = std::fs::remove_file(&t.part);
+            if let Ok(_user) = as_user() {
+                let _ = std::fs::remove_file(&t.part);
+            }
         }
     }
 

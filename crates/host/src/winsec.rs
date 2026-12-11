@@ -13,7 +13,7 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
             SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, TokenUser, ACL, DACL_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_USER,
     },
     System::{
@@ -105,6 +105,31 @@ pub fn current_session() -> u32 {
     let mut s = 0;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut s) };
     s
+}
+
+/// While alive, the current thread acts as the user logged on to a session (file access is
+/// checked against their rights, not SYSTEM's). Dropping it reverts to SYSTEM. Keep it on one
+/// thread: never hold it across an `.await`.
+pub struct Impersonation(());
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        unsafe { RevertToSelf() };
+    }
+}
+
+/// Starts acting as the user logged on to `session`; `None` on the login screen or on error.
+/// Requires SYSTEM (`WTSQueryUserToken`).
+pub fn impersonate_session_user(session: u32) -> Option<Impersonation> {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return None;
+        }
+        let ok = ImpersonateLoggedOnUser(token);
+        CloseHandle(token);
+        (ok != 0).then_some(Impersonation(()))
+    }
 }
 
 /// The Downloads folder of the user logged on to `session` (honours folder redirection), or

@@ -211,9 +211,15 @@ pub fn run() -> anyhow::Result<()> {
         warn!("cannot save {}: {e:#}", config_path().display());
     }
 
-    // Files from viewers go to the signed-in user's Downloads (we run as SYSTEM); refused on
-    // the login screen.
+    // Files from viewers go to the signed-in user's Downloads, and every file operation runs as
+    // that user: we are SYSTEM, and the folder (or a junction in it) is the user's to point
+    // anywhere. Refused on the login screen.
     veyndesk_host::files::set_download_dir_provider(move || winsec::session_downloads_dir(session));
+    veyndesk_host::files::set_user_context(move || {
+        winsec::impersonate_session_user(session)
+            .map(|g| Box::new(g) as Box<dyn std::any::Any>)
+            .ok_or_else(|| "no_download_dir".to_string())
+    });
 
     // Ctrl+Alt+Del from a viewer: ask the service (SendSAS needs a service).
     input::set_secure_attention_handler(|| match ipc::request_sas() {
