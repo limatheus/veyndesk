@@ -23,6 +23,7 @@ use veyndesk_host::{
     ipc::{Request, ServerState, Settings, WorkerInfo},
     AuthConfig, HostCommand, UiEvent,
 };
+use veyndesk_protocol::Permissions;
 
 #[cfg(windows)]
 type Svc = veyndesk_host::ipc::UiClient;
@@ -109,7 +110,8 @@ fn host_to_request(c: HostCommand) -> Request {
     match c {
         HostCommand::DisconnectAll => Request::DisconnectAll,
         HostCommand::Reconnect => Request::Reconnect,
-        HostCommand::Respond { sid, accept } => Request::Respond { sid, accept },
+        HostCommand::Respond { sid, accept, perms } => Request::Respond { sid, accept, perms },
+        HostCommand::SetPermissions { sid, perms } => Request::SetPermissions { sid, perms },
     }
 }
 
@@ -359,9 +361,15 @@ async fn set_permanent_password(state: State<'_, AppState>, password: Option<Str
     Ok(())
 }
 
+/// `perms` missing (older UI) means full control.
 #[tauri::command]
-fn respond(state: State<'_, AppState>, sid: u32, accept: bool) {
-    let _ = state.cmd.send(HostCommand::Respond { sid, accept });
+fn respond(state: State<'_, AppState>, sid: u32, accept: bool, perms: Option<Permissions>) {
+    let _ = state.cmd.send(HostCommand::Respond { sid, accept, perms: perms.unwrap_or_default() });
+}
+
+#[tauri::command]
+fn set_permissions(state: State<'_, AppState>, sid: u32, perms: Permissions) {
+    let _ = state.cmd.send(HostCommand::SetPermissions { sid, perms });
 }
 
 #[tauri::command]
@@ -512,6 +520,7 @@ fn main() {
             set_options,
             set_permanent_password,
             respond,
+            set_permissions,
             disconnect_all,
             discover_servers,
             p2p_signal,

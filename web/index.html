@@ -52,6 +52,7 @@
   .tb { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
   .tb:hover { border-color: var(--accent); }
   .tb.danger { background: #3a1518; border-color: #5c1f24; }
+  #perm { padding: 3px 8px; border-radius: 6px; font-size: 12px; background: #3d2e00; color: #f2cc60; white-space: nowrap; }
   #stats { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #stage { flex: 1; overflow: auto; display: grid; place-items: safe center; position: relative; }
   canvas#screen { display: block; cursor: default; image-rendering: auto; outline: none; touch-action: none; }
@@ -114,6 +115,7 @@
     <button class="tb" id="bClip" data-i18n-title="viewer.clip_title" title="Send text / clipboard to remote" data-i18n="viewer.clip">Clipboard</button>
     <button class="tb" id="bRefresh" data-i18n-title="viewer.refresh_title" title="Repaint full screen" data-i18n="viewer.refresh">Refresh</button>
     <button class="tb danger" id="bClose" data-i18n="viewer.disconnect">Disconnect</button>
+    <span id="perm" class="hidden" role="status" aria-live="polite"></span>
     <span id="stats"></span>
   </div>
   <div id="blocked" class="hidden" role="status" aria-live="polite"></div>
@@ -226,6 +228,10 @@ const I18N = {
     "viewer.waiting": "Waiting for first frame…",
     "viewer.blocked_secure": "The remote computer is showing an administrator prompt or the lock screen. Veyndesk can't see or control that screen yet — someone at the remote computer must answer it. The image will resume afterwards.",
     "viewer.blocked_capture": "The remote screen can't be captured right now. Showing the last image; it will resume automatically.",
+    "viewer.view_only": "View only",
+    "viewer.no_clipboard": "Clipboard off",
+    "toast.view_only": "The remote user set this session to view only",
+    "toast.control_on": "The remote user allowed you to control this computer",
     "clip.title": "Clipboard",
     "clip.desc": "Text from the remote clipboard appears here. Edit and send, or type it as keystrokes.",
     "clip.copy_local": "Copy locally",
@@ -284,6 +290,10 @@ const I18N = {
     "viewer.waiting": "İlk kare bekleniyor…",
     "viewer.blocked_secure": "Uzak bilgisayarda yönetici izni penceresi veya kilit ekranı açık. Veyndesk bu ekranı henüz göremez ve kontrol edemez — uzak bilgisayardaki biri yanıtlamalı. Ardından görüntü devam edecek.",
     "viewer.blocked_capture": "Uzak ekran şu anda yakalanamıyor. Son görüntü gösteriliyor; otomatik olarak devam edecek.",
+    "viewer.view_only": "Yalnızca izleme",
+    "viewer.no_clipboard": "Pano kapalı",
+    "toast.view_only": "Uzak kullanıcı bu oturumu yalnızca izleme olarak ayarladı",
+    "toast.control_on": "Uzak kullanıcı bu bilgisayarı kontrol etmenize izin verdi",
     "clip.title": "Pano",
     "clip.desc": "Uzak panodaki metin burada görünür. Düzenleyip gönderebilir ya da tuş vuruşları olarak yazabilirsiniz.",
     "clip.copy_local": "Yerel panoya kopyala",
@@ -472,7 +482,24 @@ function connect(id, password, viaServer) {
   };
 }
 
-function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+// What the remote user lets this session do (the host enforces it; we only stop sending).
+const CONTROL_MSGS = new Set(["mouse_move", "mouse_button", "wheel", "key", "text", "special_key"]);
+function send(obj) {
+  if (S && S.perms) {
+    if (!S.perms.control && CONTROL_MSGS.has(obj.t)) return;
+    if (!S.perms.clipboard && obj.t === "clipboard") return;
+  }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+function renderPerms() {
+  const p = S && S.perms, el = $("perm");
+  const label = !p ? "" : !p.control ? i18n.t("viewer.view_only") : !p.clipboard ? i18n.t("viewer.no_clipboard") : "";
+  el.textContent = label; el.classList.toggle("hidden", !label);
+  $("bKeys").classList.toggle("hidden", !!p && !p.control);
+  $("bClip").classList.toggle("hidden", !!p && !p.clipboard && !p.control);
+  $("clipSend").disabled = !!p && !p.clipboard;
+  $("clipType").disabled = !!p && !p.control;
+}
 
 function onControl(m, password) {
   switch (m.t) {
@@ -491,6 +518,7 @@ function onControl(m, password) {
       $("home").classList.add("hidden"); $("viewer").classList.remove("hidden");
       $("overlay").classList.remove("hidden");
       $("blocked").classList.add("hidden");
+      renderPerms(); // full control until the host says otherwise (older hosts never do)
       if (store.get("veyndesk.fit", true)) $("stage").classList.add("fit"); else $("stage").classList.remove("fit");
       canvas.focus();
       break;
@@ -508,6 +536,13 @@ function onHostEvent(e) {
     const b = $("blocked");
     b.textContent = i18n.t(e.reason === "secure_desktop" ? "viewer.blocked_secure" : "viewer.blocked_capture");
     b.classList.toggle("hidden", !e.active);
+  }
+  else if (e.t === "permissions") {
+    const had = S.perms;
+    S.perms = { control: e.control, clipboard: e.clipboard };
+    if (had && had.control !== e.control) toast(i18n.t(e.control ? "toast.control_on" : "toast.view_only"));
+    if (!e.control) S.held.clear(); // the host already released them
+    renderPerms();
   }
   else if (e.t === "clipboard") {
     S.remoteClip = e.text;

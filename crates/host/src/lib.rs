@@ -41,7 +41,14 @@ pub enum UiEvent {
     Registered { id: String },
     Disconnected { reason: String },
     Incoming { sid: u32, ip: String },
-    SessionStarted { sid: u32, ip: String },
+    SessionStarted {
+        sid: u32,
+        ip: String,
+        #[serde(default)]
+        perms: Permissions,
+    },
+    /// The local user changed what a session's viewer may do.
+    SessionPermissions { sid: u32, perms: Permissions },
     SessionEnded { sid: u32 },
     AuthFailed { sid: u32, ip: String },
     /// Correct one-time password; the local user must accept or deny (AnyDesk-style).
@@ -55,8 +62,10 @@ pub enum HostCommand {
     DisconnectAll,
     /// Drop the server connection and reconnect (e.g. after the server URL changed).
     Reconnect,
-    /// Answer to an [`UiEvent::ApprovalRequest`].
-    Respond { sid: u32, accept: bool },
+    /// Answer to an [`UiEvent::ApprovalRequest`]; `perms` applies if accepted.
+    Respond { sid: u32, accept: bool, perms: Permissions },
+    /// Change what a running session's viewer may do (e.g. switch to view-only).
+    SetPermissions { sid: u32, perms: Permissions },
 }
 
 /// Which passwords are currently accepted. All share one salt so a single challenge works.
@@ -114,6 +123,10 @@ struct Ctx {
     input: std::sync::mpsc::Sender<InputCmd>,
     shared: Arc<Shared>,
     active: Arc<Mutex<HashSet<u32>>>,
+    /// What each active session may do (enforced here and in the input thread).
+    perms: HashMap<u32, Permissions>,
+    /// Active sessions allowed to sync the clipboard (read by the input thread).
+    clipboard: Arc<Mutex<HashSet<u32>>>,
     pending: HashMap<u32, (String, String)>, // sid -> (nonce, ip)
     ips: HashMap<u32, String>,
     awaiting: HashMap<u32, (String, Instant)>, // sid -> (ip, since): waiting for local approval
@@ -132,7 +145,8 @@ pub async fn run(
     let shared = Arc::new(Shared::default());
     let active = Arc::new(Mutex::new(HashSet::new()));
     let video = video::spawn_video(source, out_tx.clone(), shared.clone());
-    let input = input::spawn_input(shared.clone(), out_tx.clone(), active.clone());
+    let clipboard = Arc::new(Mutex::new(HashSet::new()));
+    let input = input::spawn_input(shared.clone(), out_tx.clone(), clipboard.clone());
 
     let mut ctx = Ctx {
         cfg,
@@ -142,6 +156,8 @@ pub async fn run(
         input,
         shared,
         active,
+        perms: HashMap::new(),
+        clipboard,
         pending: HashMap::new(),
         ips: HashMap::new(),
         awaiting: HashMap::new(),
@@ -187,6 +203,8 @@ fn end_all_sessions(ctx: &mut Ctx) {
 
 fn end_session(ctx: &mut Ctx, sid: u32) {
     ctx.active.lock().unwrap().remove(&sid);
+    ctx.perms.remove(&sid);
+    ctx.clipboard.lock().unwrap().remove(&sid);
     ctx.ips.remove(&sid);
     let _ = ctx.video.send(VideoCmd::Remove(sid));
     let _ = ctx.input.send(InputCmd::SessionEnded(sid));
@@ -260,16 +278,23 @@ async fn connection(
                         end_session(ctx, sid);
                     }
                 }
-                Some(HostCommand::Respond { sid, accept }) => {
+                Some(HostCommand::Respond { sid, accept, perms }) => {
                     if let Some((ip, _)) = ctx.awaiting.remove(&sid) {
                         let replies = if accept {
-                            accept_session(ctx, sid, ip)
+                            accept_session(ctx, sid, ip, perms)
                         } else {
                             vec![text(&HostToServer::Reject { sid, reason: "The remote user declined the connection.".into() })]
                         };
                         for r in replies {
                             if let Err(e) = sink.send(r).await { return e.to_string(); }
                         }
+                    }
+                }
+                Some(HostCommand::SetPermissions { sid, perms }) => {
+                    if ctx.active.lock().unwrap().contains(&sid) {
+                        set_permissions(ctx, sid, perms);
+                        let m = HostToServer::ToViewer { sid, msg: perms.event() };
+                        if let Err(e) = sink.send(text(&m)).await { return e.to_string(); }
                     }
                 }
                 Some(HostCommand::Reconnect) => {
@@ -293,14 +318,37 @@ async fn connection(
     }
 }
 
-fn accept_session(ctx: &mut Ctx, sid: u32, ip: String) -> Vec<Message> {
+fn accept_session(ctx: &mut Ctx, sid: u32, ip: String, perms: Permissions) -> Vec<Message> {
     ctx.active.lock().unwrap().insert(sid);
     ctx.ips.insert(sid, ip.clone());
+    set_permissions(ctx, sid, perms);
     let (w, h) = *ctx.shared.size.lock().unwrap();
     let name = ctx.cfg.lock().unwrap().name.clone();
     let _ = ctx.video.send(VideoCmd::Add(sid));
-    let _ = ctx.ui.send(UiEvent::SessionStarted { sid, ip });
-    vec![text(&HostToServer::Accept { sid, width: w, height: h, name, os: config::os_name() })]
+    let _ = ctx.ui.send(UiEvent::SessionStarted { sid, ip, perms });
+    vec![
+        text(&HostToServer::Accept { sid, width: w, height: h, name, os: config::os_name() }),
+        // Older viewers ignore it; older servers drop it (logged), the host still enforces.
+        text(&HostToServer::ToViewer { sid, msg: perms.event() }),
+    ]
+}
+
+fn set_permissions(ctx: &mut Ctx, sid: u32, perms: Permissions) {
+    let had_control = ctx.perms.get(&sid).is_some_and(|p| p.control);
+    ctx.perms.insert(sid, perms);
+    {
+        let mut clip = ctx.clipboard.lock().unwrap();
+        if perms.clipboard {
+            clip.insert(sid);
+        } else {
+            clip.remove(&sid);
+        }
+    }
+    if had_control && !perms.control {
+        // Release whatever this viewer was holding down.
+        let _ = ctx.input.send(InputCmd::SessionEnded(sid));
+    }
+    let _ = ctx.ui.send(UiEvent::SessionPermissions { sid, perms });
 }
 
 fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
@@ -352,7 +400,7 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                     let _ = ctx.ui.send(UiEvent::ApprovalRequest { sid, ip });
                     return vec![];
                 }
-                accept_session(ctx, sid, ip)
+                accept_session(ctx, sid, ip, Permissions::default())
             } else {
                 ctx.failures.push(Instant::now());
                 let _ = ctx.ui.send(UiEvent::AuthFailed { sid, ip });
@@ -374,7 +422,16 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                     let _ = ctx.video.send(VideoCmd::SelectMonitor(index));
                 }
                 other => {
-                    let _ = ctx.input.send(InputCmd::Event(sid, other));
+                    let perms = ctx.perms.get(&sid).copied().unwrap_or_default();
+                    let allowed = match &other {
+                        ViewerInput::Clipboard { .. } => perms.clipboard,
+                        _ => perms.control,
+                    };
+                    if allowed {
+                        let _ = ctx.input.send(InputCmd::Event(sid, other));
+                    } else {
+                        tracing::debug!(sid, "input dropped: not allowed for this session");
+                    }
                 }
             }
             vec![]
@@ -390,5 +447,88 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
             vec![]
         }
         ServerToHost::Pong => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> (Ctx, std::sync::mpsc::Receiver<InputCmd>, std::sync::mpsc::Receiver<VideoCmd>) {
+        let (input, input_rx) = std::sync::mpsc::channel();
+        let (video, video_rx) = std::sync::mpsc::channel();
+        let cfg = HostConfig {
+            server: String::new(),
+            id: None,
+            key: "k".into(),
+            name: "test".into(),
+            permanent: None,
+            ask_to_accept: true,
+            run_server: false,
+            internet: false,
+            team_code: None,
+        };
+        let ctx = Ctx {
+            auth: Arc::new(Mutex::new(AuthConfig::build(&cfg, Some("pw")))),
+            cfg: Arc::new(Mutex::new(cfg)),
+            ui: mpsc::unbounded_channel().0,
+            video,
+            input,
+            shared: Arc::new(Shared::default()),
+            active: Arc::new(Mutex::new(HashSet::new())),
+            perms: HashMap::new(),
+            clipboard: Arc::new(Mutex::new(HashSet::new())),
+            pending: HashMap::new(),
+            ips: HashMap::new(),
+            awaiting: HashMap::new(),
+            failures: vec![],
+        };
+        (ctx, input_rx, video_rx)
+    }
+
+    fn from_viewer(ctx: &mut Ctx, msg: ViewerInput) {
+        handle(ctx, ServerToHost::FromViewer { sid: 1, msg });
+    }
+
+    fn events(rx: &std::sync::mpsc::Receiver<InputCmd>) -> Vec<String> {
+        rx.try_iter()
+            .map(|c| match c {
+                InputCmd::Event(_, e) => format!("{e:?}"),
+                InputCmd::SessionEnded(_) => "release".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn view_only_is_enforced_by_the_host() {
+        let (mut ctx, input, video) = ctx();
+        let replies = accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY);
+        // The viewer is told, right after Accept.
+        assert!(replies[1].to_text().unwrap().contains(r#""t":"permissions","control":false"#));
+        assert!(!ctx.clipboard.lock().unwrap().contains(&1));
+
+        from_viewer(&mut ctx, ViewerInput::MouseMove { x: 1, y: 1 });
+        from_viewer(&mut ctx, ViewerInput::Key { code: "KeyA".into(), key: "a".into(), down: true });
+        from_viewer(&mut ctx, ViewerInput::Text { text: "x".into() });
+        from_viewer(&mut ctx, ViewerInput::SpecialKey { name: "ctrl_alt_del".into() });
+        from_viewer(&mut ctx, ViewerInput::Clipboard { text: "x".into() });
+        assert_eq!(events(&input), Vec::<String>::new());
+        // Watching still works.
+        from_viewer(&mut ctx, ViewerInput::SelectMonitor { index: 1 });
+        assert!(video.try_iter().any(|c| matches!(c, VideoCmd::SelectMonitor(1))));
+
+        // Clipboard only.
+        set_permissions(&mut ctx, 1, Permissions { control: false, clipboard: true });
+        from_viewer(&mut ctx, ViewerInput::MouseMove { x: 1, y: 1 });
+        from_viewer(&mut ctx, ViewerInput::Clipboard { text: "x".into() });
+        assert_eq!(events(&input), vec![r#"Clipboard { text: "x" }"#]);
+        assert!(ctx.clipboard.lock().unwrap().contains(&1));
+
+        // Full control, then taken away again: what the viewer held down is released.
+        set_permissions(&mut ctx, 1, Permissions::default());
+        from_viewer(&mut ctx, ViewerInput::MouseMove { x: 1, y: 1 });
+        assert_eq!(events(&input), vec!["MouseMove { x: 1, y: 1 }"]);
+        set_permissions(&mut ctx, 1, Permissions::VIEW_ONLY);
+        assert_eq!(events(&input), vec!["release"]);
     }
 }

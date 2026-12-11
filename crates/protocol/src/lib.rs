@@ -113,6 +113,39 @@ pub enum HostEvent {
     /// `reason`: "secure_desktop" (Windows UAC prompt / lock screen) or "capture_failed".
     /// Sent again with `active: false` once frames flow again.
     Blocked { active: bool, reason: String },
+    /// What this viewer may do. Sent when the session starts and whenever the local user
+    /// changes it. The host enforces it; the viewer only reflects it (e.g. "View only").
+    Permissions { control: bool, clipboard: bool },
+}
+
+/// What a session's viewer may do, chosen by the local user (all allowed by default, and
+/// always for unattended / permanent-password sessions).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Permissions {
+    /// Mouse, keyboard, typed text and special keys (Ctrl+Alt+Del).
+    #[serde(default = "yes")]
+    pub control: bool,
+    /// Clipboard sync, both ways.
+    #[serde(default = "yes")]
+    pub clipboard: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Permissions { control: true, clipboard: true }
+    }
+}
+
+impl Permissions {
+    pub const VIEW_ONLY: Permissions = Permissions { control: false, clipboard: false };
+
+    pub fn event(self) -> HostEvent {
+        HostEvent::Permissions { control: self.control, clipboard: self.clipboard }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

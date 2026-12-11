@@ -100,8 +100,12 @@ impl Worker {
                 self.rebuild_auth();
                 ok(pw.into())
             }
-            Request::Respond { sid, accept } => {
-                let _ = self.cmd.send(HostCommand::Respond { sid, accept });
+            Request::Respond { sid, accept, perms } => {
+                let _ = self.cmd.send(HostCommand::Respond { sid, accept, perms });
+                ok(serde_json::Value::Null)
+            }
+            Request::SetPermissions { sid, perms } => {
+                let _ = self.cmd.send(HostCommand::SetPermissions { sid, perms });
                 ok(serde_json::Value::Null)
             }
             Request::DisconnectAll => {

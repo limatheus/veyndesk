@@ -26,15 +26,16 @@ pub enum InputCmd {
     SessionEnded(u32),
 }
 
+/// `clipboard_sessions`: the active sessions allowed to receive this PC's clipboard.
 pub fn spawn_input(
     shared: Arc<Shared>,
     out: UnboundedSender<Outgoing>,
-    active_sessions: Arc<Mutex<HashSet<u32>>>,
+    clipboard_sessions: Arc<Mutex<HashSet<u32>>>,
 ) -> mpsc::Sender<InputCmd> {
     let (tx, rx) = mpsc::channel::<InputCmd>();
     std::thread::Builder::new()
         .name("veyndesk-input".into())
-        .spawn(move || input_loop(rx, shared, out, active_sessions))
+        .spawn(move || input_loop(rx, shared, out, clipboard_sessions))
         .expect("spawn input thread");
     tx
 }
@@ -43,7 +44,7 @@ fn input_loop(
     rx: mpsc::Receiver<InputCmd>,
     shared: Arc<Shared>,
     out: UnboundedSender<Outgoing>,
-    active_sessions: Arc<Mutex<HashSet<u32>>>,
+    clipboard_sessions: Arc<Mutex<HashSet<u32>>>,
 ) {
     // Windows: move to the input desktop (UAC / lock screen) before injecting, when SYSTEM.
     let mut follower = DesktopFollower::new();
@@ -70,7 +71,7 @@ fn input_loop(
         // Host → viewer clipboard sync (polled; cheap).
         if last_poll.elapsed() > Duration::from_millis(800) {
             last_poll = Instant::now();
-            let sessions: Vec<u32> = active_sessions.lock().unwrap().iter().copied().collect();
+            let sessions: Vec<u32> = clipboard_sessions.lock().unwrap().iter().copied().collect();
             if !sessions.is_empty() {
                 if let Some(text) = clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                     if Some(&text) != last_clip.as_ref() && text.len() < 1 << 20 {

@@ -117,7 +117,9 @@
 <dialog id="approve">
   <h2 style="margin:0 0 6px;font-size:18px" data-i18n="approve.title">Incoming connection</h2>
   <p id="approveText" style="margin:0 0 6px"></p>
-  <p class="muted" style="margin:0 0 18px" data-i18n="approve.text">They entered the correct password. Allow them to see and control this computer?</p>
+  <p class="muted" style="margin:0 0 6px" data-i18n="approve.text">They entered the correct password. Allow them to see and control this computer?</p>
+  <label class="check"><input type="checkbox" id="apControl" checked> <span data-i18n="perm.control">Control mouse and keyboard</span></label>
+  <label class="check" style="margin-bottom:18px"><input type="checkbox" id="apClip" checked> <span data-i18n="perm.clipboard">Clipboard</span></label>
   <div class="row"><button class="ghost danger grow" id="deny" data-i18n="approve.deny">Deny</button><button class="ok-btn grow" id="accept" data-i18n="approve.accept">Accept</button></div>
 </dialog>
 
@@ -203,6 +205,9 @@ const I18N = {
     "approve.text": "They entered the correct password. Allow them to see and control this computer?",
     "approve.deny": "Deny",
     "approve.accept": "Accept",
+    "perm.control": "Control mouse and keyboard",
+    "perm.clipboard": "Clipboard",
+    "perm.view_only": "view only",
     "settings.title": "Settings",
     "settings.close": "Close",
     "settings.server": "Server",
@@ -280,6 +285,9 @@ const I18N = {
     "approve.text": "Doğru şifreyi girdiler. Bu bilgisayarı görmelerine ve kontrol etmelerine izin veriyor musunuz?",
     "approve.deny": "Reddet",
     "approve.accept": "Kabul et",
+    "perm.control": "Fare ve klavyeyi kontrol",
+    "perm.clipboard": "Pano",
+    "perm.view_only": "yalnızca izleme",
     "settings.title": "Ayarlar",
     "settings.close": "Kapat",
     "settings.server": "Sunucu",
@@ -444,9 +452,18 @@ function renderSessions() {
   $("sessions").innerHTML = "";
   for (const [sid, s] of sessions) {
     const d = document.createElement("div"); d.className = "sess";
-    d.innerHTML = `<span class="live"></span><span class="grow"></span>`;
+    d.innerHTML = `<span class="live"></span><span class="grow"></span>
+      <label class="check" style="margin:0"><input type="checkbox" data-p="control"> <span></span></label>
+      <label class="check" style="margin:0"><input type="checkbox" data-p="clipboard"> <span></span></label>`;
     d.querySelector(".live").textContent = i18n.t("sessions.live");
     d.querySelector(".grow").textContent = i18n.t("sessions.entry", { sid, ip: s.ip });
+    // Change what this viewer may do, live (the host enforces it).
+    for (const box of d.querySelectorAll("input[data-p]")) {
+      const key = box.dataset.p;
+      box.checked = s.perms[key];
+      box.nextElementSibling.textContent = i18n.t("perm." + key);
+      box.onchange = () => invoke("set_permissions", { sid, perms: { ...s.perms, [key]: box.checked } });
+    }
     $("sessions").appendChild(d);
   }
   $("banner").classList.toggle("on", sessions.size > 0);
@@ -463,11 +480,13 @@ function nextApproval() {
   if ($("approve").open || !approvals.length) return;
   const a = approvals[0];
   $("approveText").textContent = i18n.t("approve.request", { ip: a.ip });
+  $("apControl").checked = true; $("apClip").checked = true; // every request starts from full access
   $("approve").showModal();
 }
 function answer(accept) {
   const a = approvals.shift(); $("approve").close();
-  if (a) invoke("respond", { sid: a.sid, accept });
+  const perms = { control: $("apControl").checked, clipboard: $("apClip").checked };
+  if (a) invoke("respond", { sid: a.sid, accept, perms });
   nextApproval();
 }
 $("accept").onclick = () => answer(true);
@@ -480,7 +499,8 @@ listen("host-event", ({ payload: e }) => {
     case "connecting": setStatus("Connecting…"); break;
     case "disconnected": setStatus("Offline: " + e.reason); sessions.clear(); renderSessions(); break;
     case "approval_request": approvals.push(e); nextApproval(); break;
-    case "session_started": sessions.set(e.sid, { ip: e.ip }); renderSessions(); break;
+    case "session_started": sessions.set(e.sid, { ip: e.ip, perms: e.perms || { control: true, clipboard: true } }); renderSessions(); break;
+    case "session_permissions": { const s = sessions.get(e.sid); if (s) { s.perms = e.perms; renderSessions(); } break; }
     case "session_ended": {
       sessions.delete(e.sid); renderSessions();
       const idx = approvals.findIndex(a => a.sid === e.sid);

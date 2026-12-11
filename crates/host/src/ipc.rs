@@ -11,6 +11,7 @@
 //! [`PipeMsg`] (replies and pushed [`UiEvent`]s).
 
 use crate::UiEvent;
+use veyndesk_protocol::Permissions;
 use serde::{Deserialize, Serialize};
 
 /// Name of the Windows service (also used by the installer).
@@ -55,7 +56,13 @@ pub enum Request {
     GetInfo,
     /// New one-time password; replies with it.
     NewPassword,
-    Respond { sid: u32, accept: bool },
+    Respond {
+        sid: u32,
+        accept: bool,
+        #[serde(default)]
+        perms: Permissions,
+    },
+    SetPermissions { sid: u32, perms: Permissions },
     DisconnectAll,
     Reconnect,
     Update { settings: Settings },
@@ -354,11 +361,14 @@ mod tests {
 
     #[test]
     fn wire_format() {
-        let env = Envelope { id: 7, req: Request::Respond { sid: 3, accept: true } };
+        let env = Envelope { id: 7, req: Request::Respond { sid: 3, accept: true, perms: Permissions::VIEW_ONLY } };
         let s = serde_json::to_string(&env).unwrap();
-        assert_eq!(s, r#"{"id":7,"req":"respond","sid":3,"accept":true}"#);
+        assert_eq!(s, r#"{"id":7,"req":"respond","sid":3,"accept":true,"perms":{"control":false,"clipboard":false}}"#);
         let back: Envelope = serde_json::from_str(&s).unwrap();
-        assert!(matches!(back.req, Request::Respond { sid: 3, accept: true }));
+        assert!(matches!(back.req, Request::Respond { sid: 3, accept: true, perms: Permissions::VIEW_ONLY }));
+        // An app from before permissions existed: full control.
+        let old: Envelope = serde_json::from_str(r#"{"id":7,"req":"respond","sid":3,"accept":true}"#).unwrap();
+        assert!(matches!(old.req, Request::Respond { perms, .. } if perms == Permissions::default()));
 
         let up = Envelope { id: 1, req: Request::Update { settings: Settings { team_code: Some(None), ..Default::default() } } };
         let back: Envelope = serde_json::from_str(&serde_json::to_string(&up).unwrap()).unwrap();

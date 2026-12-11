@@ -98,7 +98,8 @@ async fn main() -> anyhow::Result<()> {
             UiEvent::Connecting { url } => println!("   connecting to {url} ..."),
             UiEvent::Disconnected { reason } => println!("   offline: {reason}"),
             UiEvent::Incoming { ip, .. } => println!("   incoming connection from {ip}"),
-            UiEvent::SessionStarted { sid, ip } => println!("** session {sid} started ({ip}) — your screen is being shared"),
+            UiEvent::SessionStarted { sid, ip, .. } => println!("** session {sid} started ({ip}) — your screen is being shared"),
+            UiEvent::SessionPermissions { .. } => {}
             UiEvent::SessionEnded { sid } => println!("   session {sid} ended"),
             UiEvent::AuthFailed { ip, .. } => println!("!! wrong password from {ip}"),
             UiEvent::Error { message } => println!("!! {message}"),
