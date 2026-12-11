@@ -3,6 +3,7 @@
 pub mod config;
 pub mod desktop;
 pub mod files;
+pub mod history;
 pub mod input;
 pub mod ipc;
 pub mod video;
@@ -137,7 +138,7 @@ struct Ctx {
     /// Files being received from viewers.
     transfers: files::Transfers,
     pending: HashMap<u32, (String, String)>, // sid -> (nonce, ip)
-    ips: HashMap<u32, String>,
+    ips: HashMap<u32, (String, Instant)>, // active sid -> (ip, since), for the history
     awaiting: HashMap<u32, (String, Instant)>, // sid -> (ip, since): waiting for local approval
     failures: Vec<Instant>,
 }
@@ -216,7 +217,9 @@ fn end_session(ctx: &mut Ctx, sid: u32) {
     ctx.perms.remove(&sid);
     ctx.clipboard.lock().unwrap().remove(&sid);
     ctx.transfers.end_session(sid);
-    ctx.ips.remove(&sid);
+    if let Some((ip, since)) = ctx.ips.remove(&sid) {
+        history::record(&ip, history::Kind::Ended { sid, secs: since.elapsed().as_secs() });
+    }
     let _ = ctx.video.send(VideoCmd::Remove(sid));
     let _ = ctx.input.send(InputCmd::SessionEnded(sid));
     let _ = ctx.ui.send(UiEvent::SessionEnded { sid });
@@ -292,8 +295,9 @@ async fn connection(
                 Some(HostCommand::Respond { sid, accept, perms }) => {
                     if let Some((ip, _)) = ctx.awaiting.remove(&sid) {
                         let replies = if accept {
-                            accept_session(ctx, sid, ip, perms)
+                            accept_session(ctx, sid, ip, perms, false)
                         } else {
+                            history::record(&ip, history::Kind::Denied);
                             vec![text(&HostToServer::Reject { sid, reason: "The remote user declined the connection.".into() })]
                         };
                         for r in replies {
@@ -326,7 +330,9 @@ async fn connection(
                 let expired: Vec<u32> = ctx.awaiting.iter()
                     .filter(|(_, (_, t))| t.elapsed() > Duration::from_secs(45)).map(|(s, _)| *s).collect();
                 for sid in expired {
-                    ctx.awaiting.remove(&sid);
+                    if let Some((ip, _)) = ctx.awaiting.remove(&sid) {
+                        history::record(&ip, history::Kind::NoAnswer);
+                    }
                     let _ = ctx.ui.send(UiEvent::SessionEnded { sid });
                     let _ = sink.send(text(&HostToServer::Reject { sid, reason: "No one accepted the connection.".into() })).await;
                 }
@@ -336,9 +342,10 @@ async fn connection(
     }
 }
 
-fn accept_session(ctx: &mut Ctx, sid: u32, ip: String, perms: Permissions) -> Vec<Message> {
+fn accept_session(ctx: &mut Ctx, sid: u32, ip: String, perms: Permissions, unattended: bool) -> Vec<Message> {
     ctx.active.lock().unwrap().insert(sid);
-    ctx.ips.insert(sid, ip.clone());
+    history::record(&ip, history::Kind::Connected { sid, unattended, perms });
+    ctx.ips.insert(sid, (ip.clone(), Instant::now()));
     set_permissions(ctx, sid, perms);
     let (w, h) = *ctx.shared.size.lock().unwrap();
     let name = ctx.cfg.lock().unwrap().name.clone();
@@ -441,6 +448,7 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
         ServerToHost::Incoming { sid, ip } => {
             ctx.failures.retain(|t| t.elapsed() < Duration::from_secs(300));
             if ctx.failures.len() >= 8 {
+                history::record(&ip, history::Kind::TooManyAttempts);
                 return vec![text(&HostToServer::Reject {
                     sid,
                     reason: "Too many wrong passwords. Try again in a few minutes.".into(),
@@ -467,9 +475,10 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                     let _ = ctx.ui.send(UiEvent::ApprovalRequest { sid, ip });
                     return vec![];
                 }
-                accept_session(ctx, sid, ip, Permissions::default())
+                accept_session(ctx, sid, ip, Permissions::default(), true)
             } else {
                 ctx.failures.push(Instant::now());
+                history::record(&ip, history::Kind::WrongPassword);
                 let _ = ctx.ui.send(UiEvent::AuthFailed { sid, ip });
                 vec![text(&HostToServer::Reject { sid, reason: "Wrong password".into() })]
             }
@@ -585,7 +594,7 @@ mod tests {
     #[test]
     fn view_only_is_enforced_by_the_host() {
         let (mut ctx, input, video) = ctx();
-        let replies = accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY);
+        let replies = accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY, false);
         // The viewer is told, right after Accept.
         assert!(replies[1].to_text().unwrap().contains(r#""t":"permissions","control":false"#));
         assert!(!ctx.clipboard.lock().unwrap().contains(&1));
@@ -619,7 +628,7 @@ mod tests {
     fn chat_reaches_the_ui_even_when_view_only() {
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
         let (mut ctx, input, _video) = ctx_with_ui(ui_tx);
-        accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY);
+        accept_session(&mut ctx, 1, "1.2.3.4".into(), Permissions::VIEW_ONLY, false);
         from_viewer(&mut ctx, ViewerInput::Chat { text: "  hello  ".into() });
         from_viewer(&mut ctx, ViewerInput::Chat { text: "   ".into() });
         let chats: Vec<_> = std::iter::from_fn(|| ui_rx.try_recv().ok())

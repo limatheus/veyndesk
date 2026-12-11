@@ -112,6 +112,12 @@ impl Worker {
                 let _ = self.cmd.send(HostCommand::Chat { sid, text });
                 ok(serde_json::Value::Null)
             }
+            // The history lives in the admin-only ProgramData folder: the app asks us for it.
+            Request::GetHistory { limit } => ok(serde_json::to_value(veyndesk_host::history::load(limit)).unwrap()),
+            Request::ClearHistory => {
+                veyndesk_host::history::clear().map_err(|e| e.to_string())?;
+                ok(serde_json::Value::Null)
+            }
             Request::DisconnectAll => {
                 let _ = self.cmd.send(HostCommand::DisconnectAll);
                 ok(serde_json::Value::Null)

@@ -52,6 +52,12 @@
   #chatLog .msg { max-width: 85%; padding: 7px 11px; border-radius: 12px; background: var(--bg); white-space: pre-wrap; word-break: break-word; user-select: text; }
   #chatLog .msg.me { align-self: flex-end; background: var(--accent); color: #fff; }
   #chatLog .who { display: block; font-size: 11px; opacity: .7; }
+  #historyDlg { width: min(640px, 94vw); }
+  #historyList { max-height: 60vh; overflow: auto; margin-top: 12px; }
+  .hist { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .hist .when { width: 120px; flex: none; }
+  .hist .ip { font-family: ui-monospace, monospace; }
+  .hist.bad .grow { color: var(--bad, #f85149); }
   .sess.file { padding: 2px 0 2px 24px; font-size: 13px; border-bottom: none; }
   .sess .unread { padding: 0 6px; border-radius: 8px; background: #d29922; color: #000; font-size: 11px; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 16px; padding: 22px; width: min(600px, 94vw); max-height: 90vh; }
@@ -69,6 +75,7 @@
 <header>
   <div class="logo">V</div><h1>Veyndesk</h1>
   <div id="status"><span class="dot"></span><span id="statusText" data-i18n="status.starting">Starting…</span></div>
+  <button class="ghost" id="openHistory" data-i18n="header.history">History</button>
   <button class="ghost" id="openSettings" data-i18n="header.settings">Settings</button>
 </header>
 
@@ -119,6 +126,13 @@
     <div id="sessions"></div>
   </section>
 </main>
+
+<dialog id="historyDlg">
+  <div class="row"><h2 style="margin:0;font-size:18px" class="grow" data-i18n="history.title">Connection history</h2>
+    <button class="ghost danger" id="historyClear" data-i18n="history.clear">Clear</button>
+    <button class="ghost" id="historyClose" data-i18n="settings.close">Close</button></div>
+  <div id="historyList"></div>
+</dialog>
 
 <dialog id="chatDlg">
   <div class="row"><h2 style="margin:0;font-size:18px" class="grow" id="chatTitle"></h2><button class="ghost" id="chatClose" data-i18n="settings.close">Close</button></div>
@@ -189,6 +203,20 @@ const I18N = {
   en: {
     "status.starting": "Starting…",
     "header.settings": "Settings",
+    "header.history": "History",
+    "history.title": "Connection history",
+    "history.clear": "Clear",
+    "history.clear_confirm": "Click again to delete all",
+    "history.empty": "No connections yet.",
+    "history.error": "Could not load the history: {error}",
+    "history.connected": "Connected",
+    "history.connected_unattended": "Connected without a prompt",
+    "history.ended": "Disconnected after {dur}",
+    "history.denied": "You denied the connection",
+    "history.no_answer": "Nobody answered the request",
+    "history.wrong_password": "Wrong password",
+    "history.too_many": "Blocked: too many wrong passwords",
+    "history.view_only": "view only",
     "banner.sharing": "Your screen is being shared.",
     "banner.disconnect_all": "Disconnect all",
     "setup.title": "First-time setup",
@@ -279,6 +307,20 @@ const I18N = {
   tr: {
     "status.starting": "Başlatılıyor…",
     "header.settings": "Ayarlar",
+    "header.history": "Geçmiş",
+    "history.title": "Bağlantı geçmişi",
+    "history.clear": "Temizle",
+    "history.clear_confirm": "Tümünü silmek için tekrar tıklayın",
+    "history.empty": "Henüz bağlantı yok.",
+    "history.error": "Geçmiş yüklenemedi: {error}",
+    "history.connected": "Bağlandı",
+    "history.connected_unattended": "Onay sorulmadan bağlandı",
+    "history.ended": "{dur} sonra bağlantı kesildi",
+    "history.denied": "Bağlantıyı reddettiniz",
+    "history.no_answer": "İsteği kimse yanıtlamadı",
+    "history.wrong_password": "Yanlış parola",
+    "history.too_many": "Engellendi: çok fazla yanlış parola",
+    "history.view_only": "yalnızca izleme",
     "banner.sharing": "Ekranınız paylaşılıyor.",
     "banner.disconnect_all": "Tümünü kes",
     "setup.title": "İlk kurulum",
@@ -636,6 +678,57 @@ $("setupSave").onclick = async () => {
 };
 
 $("openSettings").onclick = () => { load(); $("settings").showModal(); };
+
+// ---------------------------------------------------------------- connection history
+function fmtDur(secs) {
+  const h = Math.floor(secs / 3600), m = Math.floor(secs / 60) % 60, s = secs % 60;
+  return h ? `${h} h ${m} min` : m ? `${m} min ${s} s` : `${s} s`;
+}
+async function loadHistory() {
+  const list = $("historyList"); list.textContent = "";
+  let entries;
+  try { entries = await invoke("get_history"); }
+  catch (e) { list.textContent = i18n.t("history.error", { error: String(e) }); return; }
+  if (!entries.length) { list.innerHTML = `<p class="muted"></p>`; list.firstChild.textContent = i18n.t("history.empty"); }
+  const fmt = new Intl.DateTimeFormat(i18n.lang, { dateStyle: "short", timeStyle: "short" });
+  for (const e of entries) {
+    let what;
+    switch (e.event) {
+      case "connected":
+        what = i18n.t(e.unattended ? "history.connected_unattended" : "history.connected");
+        if (e.perms && !e.perms.control) what += " · " + i18n.t("history.view_only");
+        break;
+      case "ended": what = i18n.t("history.ended", { dur: fmtDur(e.secs) }); break;
+      case "denied": what = i18n.t("history.denied"); break;
+      case "no_answer": what = i18n.t("history.no_answer"); break;
+      case "wrong_password": what = i18n.t("history.wrong_password"); break;
+      case "too_many_attempts": what = i18n.t("history.too_many"); break;
+      default: what = e.event;
+    }
+    const bad = ["denied", "wrong_password", "too_many_attempts"].includes(e.event);
+    const r = document.createElement("div"); r.className = "hist" + (bad ? " bad" : "");
+    r.innerHTML = `<span class="when muted"></span><span class="grow"></span><span class="ip muted"></span>`;
+    r.children[0].textContent = fmt.format(new Date(e.at));
+    r.children[1].textContent = (e.sid != null ? `#${e.sid} · ` : "") + what;
+    r.children[2].textContent = e.ip;
+    list.appendChild(r);
+  }
+}
+// Clearing takes a second click (window.confirm isn't available in every webview).
+let clearArmed = null;
+function disarmClear() { clearTimeout(clearArmed); clearArmed = null; $("historyClear").textContent = i18n.t("history.clear"); }
+$("openHistory").onclick = () => { disarmClear(); loadHistory(); $("historyDlg").showModal(); };
+$("historyClose").onclick = () => $("historyDlg").close();
+$("historyClear").onclick = async () => {
+  if (!clearArmed) {
+    $("historyClear").textContent = i18n.t("history.clear_confirm");
+    clearArmed = setTimeout(disarmClear, 4000);
+    return;
+  }
+  disarmClear();
+  try { await invoke("clear_history"); } catch (e) { setStatus(String(e)); }
+  loadHistory();
+};
 $("closeSettings").onclick = () => $("settings").close();
 $("saveServer").onclick = async () => {
   $("setErr").textContent = "";

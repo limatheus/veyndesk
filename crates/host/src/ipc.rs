@@ -64,6 +64,9 @@ pub enum Request {
     },
     SetPermissions { sid: u32, perms: Permissions },
     Chat { sid: u32, text: String },
+    /// The newest `limit` connection history entries, newest first.
+    GetHistory { limit: usize },
+    ClearHistory,
     DisconnectAll,
     Reconnect,
     Update { settings: Settings },

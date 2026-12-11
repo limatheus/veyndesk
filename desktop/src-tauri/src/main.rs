@@ -343,6 +343,24 @@ async fn set_options(state: State<'_, AppState>, ask_to_accept: bool) -> Result<
     Ok(())
 }
 
+/// Who connected to this computer (newest first).
+#[tauri::command]
+async fn get_history(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    const LIMIT: usize = 200;
+    if let Some(svc) = state.svc.clone() {
+        return svc.call(Request::GetHistory { limit: LIMIT }).await;
+    }
+    Ok(serde_json::to_value(veyndesk_host::history::load(LIMIT)).unwrap())
+}
+
+#[tauri::command]
+async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(svc) = state.svc.clone() {
+        return svc.call(Request::ClearHistory).await.map(|_| ());
+    }
+    veyndesk_host::history::clear().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn set_permanent_password(state: State<'_, AppState>, password: Option<String>) -> Result<(), String> {
     if let Some(svc) = state.svc.clone() {
@@ -549,6 +567,8 @@ fn main() {
             respond,
             set_permissions,
             send_chat,
+            get_history,
+            clear_history,
             reveal_file,
             disconnect_all,
             discover_servers,
