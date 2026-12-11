@@ -385,8 +385,13 @@ fn reveal_file(path: String) -> Result<(), String> {
     if !p.is_file() {
         return Err("The file is no longer there.".into());
     }
+    // Explorer misreads `"/select,C:\a b.txt"` (how Rust quotes an argument with a space):
+    // pass `/select,"C:\a b.txt"` as is. Paths can't contain `"` on Windows.
     #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn()
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg("-R").arg(p).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
