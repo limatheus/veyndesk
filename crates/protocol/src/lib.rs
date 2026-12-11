@@ -89,7 +89,21 @@ pub enum ViewerInput {
     SpecialKey { name: String },
     /// A chat message to the person at the host (allowed in view-only sessions too).
     Chat { text: String },
+    /// Start sending a file to the host (saved in the user's Downloads folder).
+    /// `id` is chosen by the viewer, unique within the session.
+    FileStart { id: u32, name: String, size: u64 },
+    /// The next piece of the file: base64 of at most [`FILE_CHUNK`] bytes, at `offset`.
+    FileChunk { id: u32, offset: u64, data: String },
+    /// Every byte was sent; the host checks the size and keeps the file.
+    FileEnd { id: u32 },
+    FileCancel { id: u32 },
 }
+
+/// Bytes per [`ViewerInput::FileChunk`] (≈15 KB once base64-encoded: fits a WebRTC data
+/// channel message everywhere).
+pub const FILE_CHUNK: usize = 11_000;
+/// Largest file a viewer may send.
+pub const FILE_MAX_SIZE: u64 = 4 << 30;
 
 /// Longest chat message, in characters; longer ones are cut.
 pub const CHAT_MAX_CHARS: usize = 2000;
@@ -126,9 +140,20 @@ pub enum HostEvent {
     Blocked { active: bool, reason: String },
     /// What this viewer may do. Sent when the session starts and whenever the local user
     /// changes it. The host enforces it; the viewer only reflects it (e.g. "View only").
-    Permissions { control: bool, clipboard: bool },
+    Permissions {
+        control: bool,
+        clipboard: bool,
+        #[serde(default = "yes")]
+        files: bool,
+    },
     /// A chat message from the person at the host.
     Chat { text: String },
+    /// Bytes of file `id` the host has written so far (flow control and progress).
+    FileAck { id: u32, received: u64 },
+    /// File `id` is saved, as `name` in the user's Downloads folder.
+    FileDone { id: u32, name: String },
+    /// File `id` was refused or failed; nothing is kept.
+    FileError { id: u32, reason: String },
 }
 
 /// What a session's viewer may do, chosen by the local user (all allowed by default, and
@@ -141,6 +166,9 @@ pub struct Permissions {
     /// Clipboard sync, both ways.
     #[serde(default = "yes")]
     pub clipboard: bool,
+    /// Sending files to this computer.
+    #[serde(default = "yes")]
+    pub files: bool,
 }
 
 fn yes() -> bool {
@@ -149,15 +177,15 @@ fn yes() -> bool {
 
 impl Default for Permissions {
     fn default() -> Self {
-        Permissions { control: true, clipboard: true }
+        Permissions { control: true, clipboard: true, files: true }
     }
 }
 
 impl Permissions {
-    pub const VIEW_ONLY: Permissions = Permissions { control: false, clipboard: false };
+    pub const VIEW_ONLY: Permissions = Permissions { control: false, clipboard: false, files: false };
 
     pub fn event(self) -> HostEvent {
-        HostEvent::Permissions { control: self.control, clipboard: self.clipboard }
+        HostEvent::Permissions { control: self.control, clipboard: self.clipboard, files: self.files }
     }
 }
 

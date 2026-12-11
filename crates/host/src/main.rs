@@ -101,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
             UiEvent::SessionStarted { sid, ip, .. } => println!("** session {sid} started ({ip}) — your screen is being shared"),
             UiEvent::SessionPermissions { .. } => {}
             UiEvent::Chat { sid, text } => println!("   [chat] session {sid}: {text}"),
+            UiEvent::FileReceived { sid, path, .. } => println!("   session {sid} sent a file: {path}"),
             UiEvent::SessionEnded { sid } => println!("   session {sid} ended"),
             UiEvent::AuthFailed { ip, .. } => println!("!! wrong password from {ip}"),
             UiEvent::Error { message } => println!("!! {message}"),

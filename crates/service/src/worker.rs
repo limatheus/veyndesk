@@ -211,6 +211,10 @@ pub fn run() -> anyhow::Result<()> {
         warn!("cannot save {}: {e:#}", config_path().display());
     }
 
+    // Files from viewers go to the signed-in user's Downloads (we run as SYSTEM); refused on
+    // the login screen.
+    veyndesk_host::files::set_download_dir_provider(move || winsec::session_downloads_dir(session));
+
     // Ctrl+Alt+Del from a viewer: ask the service (SendSAS needs a service).
     input::set_secure_attention_handler(|| match ipc::request_sas() {
         Ok(()) => true,

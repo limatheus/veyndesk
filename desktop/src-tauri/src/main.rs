@@ -378,6 +378,22 @@ fn send_chat(state: State<'_, AppState>, sid: u32, text: String) {
     let _ = state.cmd.send(HostCommand::Chat { sid, text });
 }
 
+/// Shows a received file in the system file manager (selects it; never opens it).
+#[tauri::command]
+fn reveal_file(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.is_file() {
+        return Err("The file is no longer there.".into());
+    }
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg("-R").arg(p).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn();
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn disconnect_all(state: State<'_, AppState>) {
     let _ = state.cmd.send(HostCommand::DisconnectAll);
@@ -528,6 +544,7 @@ fn main() {
             respond,
             set_permissions,
             send_chat,
+            reveal_file,
             disconnect_all,
             discover_servers,
             p2p_signal,

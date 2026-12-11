@@ -52,6 +52,7 @@
   #chatLog .msg { max-width: 85%; padding: 7px 11px; border-radius: 12px; background: var(--bg); white-space: pre-wrap; word-break: break-word; user-select: text; }
   #chatLog .msg.me { align-self: flex-end; background: var(--accent); color: #fff; }
   #chatLog .who { display: block; font-size: 11px; opacity: .7; }
+  .sess.file { padding: 2px 0 2px 24px; font-size: 13px; border-bottom: none; }
   .sess .unread { padding: 0 6px; border-radius: 8px; background: #d29922; color: #000; font-size: 11px; }
   dialog { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 16px; padding: 22px; width: min(600px, 94vw); max-height: 90vh; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
@@ -130,7 +131,8 @@
   <p id="approveText" style="margin:0 0 6px"></p>
   <p class="muted" style="margin:0 0 6px" data-i18n="approve.text">They entered the correct password. Allow them to see and control this computer?</p>
   <label class="check"><input type="checkbox" id="apControl" checked> <span data-i18n="perm.control">Control mouse and keyboard</span></label>
-  <label class="check" style="margin-bottom:18px"><input type="checkbox" id="apClip" checked> <span data-i18n="perm.clipboard">Clipboard</span></label>
+  <label class="check"><input type="checkbox" id="apClip" checked> <span data-i18n="perm.clipboard">Clipboard</span></label>
+  <label class="check" style="margin-bottom:18px"><input type="checkbox" id="apFiles" checked> <span data-i18n="perm.files">Receive files</span></label>
   <div class="row"><button class="ghost danger grow" id="deny" data-i18n="approve.deny">Deny</button><button class="ok-btn grow" id="accept" data-i18n="approve.accept">Accept</button></div>
 </dialog>
 
@@ -219,6 +221,9 @@ const I18N = {
     "perm.control": "Control mouse and keyboard",
     "perm.clipboard": "Clipboard",
     "perm.view_only": "view only",
+    "perm.files": "Receive files",
+    "files.received": "Received {name}",
+    "files.show": "Show in folder",
     "chat.open": "Chat",
     "chat.title": "Chat with #{sid} ({ip})",
     "chat.ph": "Message",
@@ -305,6 +310,9 @@ const I18N = {
     "perm.control": "Fare ve klavyeyi kontrol",
     "perm.clipboard": "Pano",
     "perm.view_only": "yalnızca izleme",
+    "perm.files": "Dosya al",
+    "files.received": "{name} alındı",
+    "files.show": "Klasörde göster",
     "chat.open": "Sohbet",
     "chat.title": "#{sid} ({ip}) ile sohbet",
     "chat.ph": "Mesaj",
@@ -478,6 +486,7 @@ function renderSessions() {
     d.innerHTML = `<span class="live"></span><span class="grow"></span>
       <label class="check" style="margin:0"><input type="checkbox" data-p="control"> <span></span></label>
       <label class="check" style="margin:0"><input type="checkbox" data-p="clipboard"> <span></span></label>
+      <label class="check" style="margin:0"><input type="checkbox" data-p="files"> <span></span></label>
       <button class="ghost chat-btn"></button>`;
     const cb = d.querySelector(".chat-btn");
     cb.textContent = i18n.t("chat.open");
@@ -488,11 +497,20 @@ function renderSessions() {
     // Change what this viewer may do, live (the host enforces it).
     for (const box of d.querySelectorAll("input[data-p]")) {
       const key = box.dataset.p;
-      box.checked = s.perms[key];
+      box.checked = s.perms[key] !== false; // missing (older host) = allowed
       box.nextElementSibling.textContent = i18n.t("perm." + key);
       box.onchange = () => invoke("set_permissions", { sid, perms: { ...s.perms, [key]: box.checked } });
     }
     $("sessions").appendChild(d);
+    // Files this viewer sent, newest first.
+    for (const f of s.files.slice(-5).reverse()) {
+      const r = document.createElement("div"); r.className = "sess file";
+      r.innerHTML = `<span class="grow muted"></span><button class="ghost"></button>`;
+      r.querySelector("span").textContent = i18n.t("files.received", { name: f.name });
+      const b = r.querySelector("button"); b.textContent = i18n.t("files.show");
+      b.onclick = () => invoke("reveal_file", { path: f.path }).catch((e) => setStatus(String(e)));
+      $("sessions").appendChild(r);
+    }
   }
   $("banner").classList.toggle("on", sessions.size > 0);
 }
@@ -539,12 +557,12 @@ function nextApproval() {
   if ($("approve").open || !approvals.length) return;
   const a = approvals[0];
   $("approveText").textContent = i18n.t("approve.request", { ip: a.ip });
-  $("apControl").checked = true; $("apClip").checked = true; // every request starts from full access
+  $("apControl").checked = $("apClip").checked = $("apFiles").checked = true; // every request starts from full access
   $("approve").showModal();
 }
 function answer(accept) {
   const a = approvals.shift(); $("approve").close();
-  const perms = { control: $("apControl").checked, clipboard: $("apClip").checked };
+  const perms = { control: $("apControl").checked, clipboard: $("apClip").checked, files: $("apFiles").checked };
   if (a) invoke("respond", { sid: a.sid, accept, perms });
   nextApproval();
 }
@@ -558,7 +576,8 @@ listen("host-event", ({ payload: e }) => {
     case "connecting": setStatus("Connecting…"); break;
     case "disconnected": setStatus("Offline: " + e.reason); sessions.clear(); renderSessions(); break;
     case "approval_request": approvals.push(e); nextApproval(); break;
-    case "session_started": sessions.set(e.sid, { ip: e.ip, perms: e.perms || { control: true, clipboard: true }, chat: [], unread: 0 }); renderSessions(); break;
+    case "session_started": sessions.set(e.sid, { ip: e.ip, perms: e.perms || { control: true, clipboard: true, files: true }, chat: [], unread: 0, files: [] }); renderSessions(); break;
+    case "file_received": { const s = sessions.get(e.sid); if (s) { s.files.push({ name: e.name, path: e.path }); renderSessions(); } break; }
     case "chat": {
       const s = sessions.get(e.sid); if (!s) break;
       s.chat.push({ me: false, text: e.text, at: new Date() });

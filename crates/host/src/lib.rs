@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod desktop;
+pub mod files;
 pub mod input;
 pub mod ipc;
 pub mod video;
@@ -51,6 +52,8 @@ pub enum UiEvent {
     SessionPermissions { sid: u32, perms: Permissions },
     /// A chat message from a session's viewer.
     Chat { sid: u32, text: String },
+    /// A viewer sent a file; it is saved at `path`.
+    FileReceived { sid: u32, name: String, path: String },
     SessionEnded { sid: u32 },
     AuthFailed { sid: u32, ip: String },
     /// Correct one-time password; the local user must accept or deny (AnyDesk-style).
@@ -131,6 +134,8 @@ struct Ctx {
     perms: HashMap<u32, Permissions>,
     /// Active sessions allowed to sync the clipboard (read by the input thread).
     clipboard: Arc<Mutex<HashSet<u32>>>,
+    /// Files being received from viewers.
+    transfers: files::Transfers,
     pending: HashMap<u32, (String, String)>, // sid -> (nonce, ip)
     ips: HashMap<u32, String>,
     awaiting: HashMap<u32, (String, Instant)>, // sid -> (ip, since): waiting for local approval
@@ -162,6 +167,7 @@ pub async fn run(
         active,
         perms: HashMap::new(),
         clipboard,
+        transfers: files::Transfers::default(),
         pending: HashMap::new(),
         ips: HashMap::new(),
         awaiting: HashMap::new(),
@@ -209,6 +215,7 @@ fn end_session(ctx: &mut Ctx, sid: u32) {
     ctx.active.lock().unwrap().remove(&sid);
     ctx.perms.remove(&sid);
     ctx.clipboard.lock().unwrap().remove(&sid);
+    ctx.transfers.end_session(sid);
     ctx.ips.remove(&sid);
     let _ = ctx.video.send(VideoCmd::Remove(sid));
     let _ = ctx.input.send(InputCmd::SessionEnded(sid));
@@ -344,6 +351,52 @@ fn accept_session(ctx: &mut Ctx, sid: u32, ip: String, perms: Permissions) -> Ve
     ]
 }
 
+/// A file transfer message from viewer `sid`; replies with progress, the result or an error.
+fn file_msg(ctx: &mut Ctx, sid: u32, msg: ViewerInput) -> Vec<Message> {
+    let allowed = ctx.perms.get(&sid).is_some_and(|p| p.files);
+    let reply = |msg: HostEvent| vec![text(&HostToServer::ToViewer { sid, msg })];
+    let refused = |id: u32| reply(HostEvent::FileError { id, reason: "files_not_allowed".into() });
+    match msg {
+        ViewerInput::FileStart { id, name, size } => {
+            if !allowed {
+                return refused(id);
+            }
+            match ctx.transfers.start(sid, id, &name, size) {
+                Ok(received) => reply(HostEvent::FileAck { id, received }),
+                Err(reason) => reply(HostEvent::FileError { id, reason }),
+            }
+        }
+        ViewerInput::FileChunk { id, offset, data } => {
+            if !allowed {
+                return refused(id);
+            }
+            match ctx.transfers.chunk(sid, id, offset, &data) {
+                Ok(received) => reply(HostEvent::FileAck { id, received }),
+                Err(reason) => reply(HostEvent::FileError { id, reason }),
+            }
+        }
+        ViewerInput::FileEnd { id } => {
+            if !allowed {
+                return refused(id);
+            }
+            match ctx.transfers.end(sid, id) {
+                Ok(saved) => {
+                    info!(sid, name = %saved.name, "file received");
+                    let path = saved.path.display().to_string();
+                    let _ = ctx.ui.send(UiEvent::FileReceived { sid, name: saved.name.clone(), path });
+                    reply(HostEvent::FileDone { id, name: saved.name })
+                }
+                Err(reason) => reply(HostEvent::FileError { id, reason }),
+            }
+        }
+        ViewerInput::FileCancel { id } => {
+            ctx.transfers.cancel(sid, id);
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
 fn set_permissions(ctx: &mut Ctx, sid: u32, perms: Permissions) {
     let had_control = ctx.perms.get(&sid).is_some_and(|p| p.control);
     ctx.perms.insert(sid, perms);
@@ -358,6 +411,9 @@ fn set_permissions(ctx: &mut Ctx, sid: u32, perms: Permissions) {
     if had_control && !perms.control {
         // Release whatever this viewer was holding down.
         let _ = ctx.input.send(InputCmd::SessionEnded(sid));
+    }
+    if !perms.files {
+        ctx.transfers.end_session(sid);
     }
     let _ = ctx.ui.send(UiEvent::SessionPermissions { sid, perms });
 }
@@ -437,6 +493,10 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                         let _ = ctx.ui.send(UiEvent::Chat { sid, text });
                     }
                 }
+                ViewerInput::FileStart { .. }
+                | ViewerInput::FileChunk { .. }
+                | ViewerInput::FileEnd { .. }
+                | ViewerInput::FileCancel { .. } => return file_msg(ctx, sid, msg),
                 other => {
                     let perms = ctx.perms.get(&sid).copied().unwrap_or_default();
                     let allowed = match &other {
@@ -500,6 +560,7 @@ mod tests {
             active: Arc::new(Mutex::new(HashSet::new())),
             perms: HashMap::new(),
             clipboard: Arc::new(Mutex::new(HashSet::new())),
+            transfers: files::Transfers::default(),
             pending: HashMap::new(),
             ips: HashMap::new(),
             awaiting: HashMap::new(),
@@ -540,7 +601,7 @@ mod tests {
         assert!(video.try_iter().any(|c| matches!(c, VideoCmd::SelectMonitor(1))));
 
         // Clipboard only.
-        set_permissions(&mut ctx, 1, Permissions { control: false, clipboard: true });
+        set_permissions(&mut ctx, 1, Permissions { control: false, clipboard: true, files: false });
         from_viewer(&mut ctx, ViewerInput::MouseMove { x: 1, y: 1 });
         from_viewer(&mut ctx, ViewerInput::Clipboard { text: "x".into() });
         assert_eq!(events(&input), vec![r#"Clipboard { text: "x" }"#]);

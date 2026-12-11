@@ -1,7 +1,11 @@
 //! Windows security helpers for the service / worker: SDDL security descriptors (named
 //! pipes, the `%ProgramData%\Veyndesk` folder), sessions and the logged-on user.
 
-use std::{ffi::c_void, path::Path, ptr::null_mut};
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, LocalFree, HANDLE},
     Security::{
@@ -13,9 +17,11 @@ use windows_sys::Win32::{
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_USER,
     },
     System::{
+        Com::CoTaskMemFree,
         RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken},
         Threading::GetCurrentProcessId,
     },
+    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
 };
 
 /// Full control for SYSTEM and Administrators only, inherited by everything inside.
@@ -99,6 +105,30 @@ pub fn current_session() -> u32 {
     let mut s = 0;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut s) };
     s
+}
+
+/// The Downloads folder of the user logged on to `session` (honours folder redirection), or
+/// `None` on the login screen. Requires SYSTEM (`WTSQueryUserToken`).
+pub fn session_downloads_dir(session: u32) -> Option<PathBuf> {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return None;
+        }
+        let mut p: windows_sys::core::PWSTR = null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, token, &mut p);
+        CloseHandle(token);
+        if hr < 0 || p.is_null() {
+            if !p.is_null() {
+                CoTaskMemFree(p.cast());
+            }
+            return None;
+        }
+        let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+        let dir = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        CoTaskMemFree(p.cast());
+        Some(PathBuf::from(dir))
+    }
 }
 
 /// SID (`S-1-5-21-…`) of the user logged on to `session`, or `None` on the login screen.

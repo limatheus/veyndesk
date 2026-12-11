@@ -146,7 +146,11 @@ fn input_loop(
                     ViewerInput::Ack { .. }
                     | ViewerInput::Refresh
                     | ViewerInput::SelectMonitor { .. }
-                    | ViewerInput::Chat { .. } => Ok(()),
+                    | ViewerInput::Chat { .. }
+                    | ViewerInput::FileStart { .. }
+                    | ViewerInput::FileChunk { .. }
+                    | ViewerInput::FileEnd { .. }
+                    | ViewerInput::FileCancel { .. } => Ok(()),
                 };
                 if let Err(e) = r {
                     debug!("input error: {e}");

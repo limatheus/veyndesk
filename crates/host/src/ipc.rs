@@ -364,7 +364,7 @@ mod tests {
     fn wire_format() {
         let env = Envelope { id: 7, req: Request::Respond { sid: 3, accept: true, perms: Permissions::VIEW_ONLY } };
         let s = serde_json::to_string(&env).unwrap();
-        assert_eq!(s, r#"{"id":7,"req":"respond","sid":3,"accept":true,"perms":{"control":false,"clipboard":false}}"#);
+        assert_eq!(s, r#"{"id":7,"req":"respond","sid":3,"accept":true,"perms":{"control":false,"clipboard":false,"files":false}}"#);
         let back: Envelope = serde_json::from_str(&s).unwrap();
         assert!(matches!(back.req, Request::Respond { sid: 3, accept: true, perms: Permissions::VIEW_ONLY }));
         // An app from before permissions existed: full control.
