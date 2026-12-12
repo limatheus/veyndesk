@@ -118,7 +118,9 @@ impl Transfers {
             let _ = std::fs::remove_file(&t.part);
             return Err(format!("incomplete: {} of {} bytes", t.received, t.size));
         }
-        let r = t.file.flush().and_then(|_| t.file.sync_all());
+        // No sync_all: forcing a multi-GB file to disk here would stall input and video for
+        // every session (this runs on the connection loop). The OS writes it out normally.
+        let r = t.file.flush();
         drop(t.file);
         let path = free_path(&t.dir, &t.name);
         match r.and_then(|_| std::fs::rename(&t.part, &path)) {
