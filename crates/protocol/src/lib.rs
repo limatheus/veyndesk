@@ -97,6 +97,9 @@ pub enum ViewerInput {
     /// Every byte was sent; the host checks the size and keeps the file.
     FileEnd { id: u32 },
     FileCancel { id: u32 },
+    /// Ask for [`HostEvent::Cursor`] updates (the captured image has no pointer). Sent by the
+    /// viewer, so old servers / hosts never get a flood of events they don't know.
+    CursorUpdates { on: bool },
 }
 
 /// Bytes per [`ViewerInput::FileChunk`] (≈15 KB once base64-encoded: fits a WebRTC data
@@ -154,6 +157,9 @@ pub enum HostEvent {
     FileDone { id: u32, name: String },
     /// File `id` was refused or failed; nothing is kept.
     FileError { id: u32, reason: String },
+    /// Where the host's mouse pointer is, in frame pixels of the shared monitor (same space as
+    /// [`ViewerInput::MouseMove`]); `visible` is false when it is on another monitor.
+    Cursor { x: i32, y: i32, visible: bool },
 }
 
 /// What a session's viewer may do, chosen by the local user (all allowed by default, and

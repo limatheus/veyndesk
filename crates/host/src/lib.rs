@@ -135,6 +135,8 @@ struct Ctx {
     perms: HashMap<u32, Permissions>,
     /// Active sessions allowed to sync the clipboard (read by the input thread).
     clipboard: Arc<Mutex<HashSet<u32>>>,
+    /// Active sessions that asked for pointer updates (read by the input thread).
+    cursor: Arc<Mutex<HashSet<u32>>>,
     /// Files being received from viewers.
     transfers: files::Transfers,
     pending: HashMap<u32, (String, String)>, // sid -> (nonce, ip)
@@ -156,7 +158,8 @@ pub async fn run(
     let active = Arc::new(Mutex::new(HashSet::new()));
     let video = video::spawn_video(source, out_tx.clone(), shared.clone());
     let clipboard = Arc::new(Mutex::new(HashSet::new()));
-    let input = input::spawn_input(shared.clone(), out_tx.clone(), clipboard.clone());
+    let cursor = Arc::new(Mutex::new(HashSet::new()));
+    let input = input::spawn_input(shared.clone(), out_tx.clone(), clipboard.clone(), cursor.clone());
 
     let mut ctx = Ctx {
         cfg,
@@ -168,6 +171,7 @@ pub async fn run(
         active,
         perms: HashMap::new(),
         clipboard,
+        cursor,
         transfers: files::Transfers::default(),
         pending: HashMap::new(),
         ips: HashMap::new(),
@@ -216,6 +220,7 @@ fn end_session(ctx: &mut Ctx, sid: u32) {
     ctx.active.lock().unwrap().remove(&sid);
     ctx.perms.remove(&sid);
     ctx.clipboard.lock().unwrap().remove(&sid);
+    ctx.cursor.lock().unwrap().remove(&sid);
     ctx.transfers.end_session(sid);
     if let Some((ip, since)) = ctx.ips.remove(&sid) {
         history::record(&ip, history::Kind::Ended { sid, secs: since.elapsed().as_secs() });
@@ -502,6 +507,11 @@ fn handle(ctx: &mut Ctx, m: ServerToHost) -> Vec<Message> {
                         let _ = ctx.ui.send(UiEvent::Chat { sid, text });
                     }
                 }
+                // Seeing the pointer is part of seeing the screen: allowed in view-only too.
+                ViewerInput::CursorUpdates { on } => {
+                    let mut c = ctx.cursor.lock().unwrap();
+                    if on { c.insert(sid); } else { c.remove(&sid); }
+                }
                 ViewerInput::FileStart { .. }
                 | ViewerInput::FileChunk { .. }
                 | ViewerInput::FileEnd { .. }
@@ -569,6 +579,7 @@ mod tests {
             active: Arc::new(Mutex::new(HashSet::new())),
             perms: HashMap::new(),
             clipboard: Arc::new(Mutex::new(HashSet::new())),
+            cursor: Arc::new(Mutex::new(HashSet::new())),
             transfers: files::Transfers::default(),
             pending: HashMap::new(),
             ips: HashMap::new(),

@@ -76,6 +76,8 @@
   #chatForm { display: flex; gap: 6px; }
   #chatForm input { flex: 1; min-width: 0; }
   #bChat .n { margin-left: 4px; padding: 0 6px; border-radius: 8px; background: #d29922; color: #000; font-size: 11px; }
+  #rcursor { position: fixed; left: 0; top: 0; width: 18px; height: 24px; pointer-events: none; z-index: 4;
+    filter: drop-shadow(0 1px 1px rgba(0,0,0,.6)); will-change: transform; }
   #files { position: fixed; left: 16px; bottom: 16px; z-index: 20; display: flex; flex-direction: column; gap: 6px; width: min(340px, 92vw); }
   #files .f { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; font-size: 13px; }
   #files .f .bar { height: 4px; border-radius: 2px; background: var(--border); margin-top: 6px; overflow: hidden; }
@@ -146,6 +148,7 @@
   <div id="stage" class="fit">
     <canvas id="screen" tabindex="0"></canvas>
     <div id="overlay" data-i18n="viewer.waiting">Waiting for first frame…</div>
+    <svg id="rcursor" class="hidden" viewBox="0 0 18 24" aria-hidden="true"><path d="M1 1 L1 19 L5.5 14.8 L8.6 22 L11.6 20.7 L8.6 13.7 L14.6 13.7 Z" fill="#fff" stroke="#000" stroke-width="1.4" stroke-linejoin="round"/></svg>
   </div>
 </section>
 
@@ -652,6 +655,8 @@ function onControl(m, password) {
       $("overlay").classList.remove("hidden");
       $("blocked").classList.add("hidden");
       renderPerms(); // full control until the host says otherwise (older hosts never do)
+      S.rcursor = null; drawRemoteCursor();
+      send({ t: "cursor_updates", on: true }); // older hosts / servers ignore it
       $("chatLog").innerHTML = ""; $("chatDlg").close(); renderUnread();
       if (store.get("veyndesk.fit", true)) $("stage").classList.add("fit"); else $("stage").classList.remove("fit");
       canvas.focus();
@@ -693,6 +698,7 @@ function onHostEvent(e) {
     if (!$("chatDlg").open) { S.unread = (S.unread || 0) + 1; renderUnread(); toast(i18n.t("toast.chat", { text: e.text.slice(0, 80) })); }
   }
   else if (e.t === "file_ack" || e.t === "file_done" || e.t === "file_error") onFileEvent(e);
+  else if (e.t === "cursor") { S.rcursor = e; drawRemoteCursor(); }
   else if (e.t === "clipboard") {
     S.remoteClip = e.text;
     $("clipText").value = e.text;
@@ -747,6 +753,7 @@ function updateStats() {
 
 function resetHome() {
   releaseAll();
+  $("rcursor").classList.add("hidden");
   ws = null;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   $("viewer").classList.add("hidden"); $("home").classList.remove("hidden");
@@ -763,6 +770,7 @@ function layout() {
   if (st.classList.contains("fit")) scale = Math.min(st.clientWidth / S.fw, st.clientHeight / S.fh);
   canvas.style.width = Math.floor(S.fw * scale) + "px";
   canvas.style.height = Math.floor(S.fh * scale) + "px";
+  drawRemoteCursor();
 }
 window.addEventListener("resize", layout);
 document.addEventListener("fullscreenchange", () => setTimeout(layout, 50));
@@ -778,7 +786,31 @@ function queueMove(cx, cy) {
   moveQueued = toFrame(cx, cy);
   if (first) requestAnimationFrame(() => { send({ t: "mouse_move", ...moveQueued }); moveQueued = null; });
 }
-canvas.addEventListener("mousemove", (e) => { if (S && S.connected && S.fw) queueMove(e.clientX, e.clientY); });
+canvas.addEventListener("mousemove", (e) => {
+  if (!S || !S.connected || !S.fw) return;
+  S.localMove = performance.now(); drawRemoteCursor();
+  queueMove(e.clientX, e.clientY);
+});
+
+// ---------------------------------------------------------------- remote pointer
+// The captured image has no pointer: the host sends where it is and we draw it. While this
+// viewer is the one moving the mouse, its own pointer is already there: no second arrow.
+const LOCAL_MOVE_HIDE_MS = 1500;
+let rcursorTimer = null;
+function drawRemoteCursor() {
+  const el = $("rcursor"), c = S && S.rcursor;
+  const mine = S && S.localMove && (!S.perms || S.perms.control) && performance.now() - S.localMove < LOCAL_MOVE_HIDE_MS;
+  clearTimeout(rcursorTimer);
+  if (mine) rcursorTimer = setTimeout(drawRemoteCursor, LOCAL_MOVE_HIDE_MS);
+  if (!c || !c.visible || !S.fw || mine || $("viewer").classList.contains("hidden")) { el.classList.add("hidden"); return; }
+  const r = canvas.getBoundingClientRect(), st = $("stage").getBoundingClientRect();
+  const x = r.left + c.x * r.width / S.fw, y = r.top + c.y * r.height / S.fh;
+  if (x < st.left || y < st.top || x > st.right || y > st.bottom) { el.classList.add("hidden"); return; }
+  el.style.transform = `translate(${x - 1}px, ${y - 1}px)`;
+  el.classList.remove("hidden");
+}
+$("stage").addEventListener("scroll", drawRemoteCursor);
+window.addEventListener("resize", () => setTimeout(drawRemoteCursor, 60));
 canvas.addEventListener("mousedown", (e) => {
   if (!S || !S.connected) return; e.preventDefault(); canvas.focus();
   send({ t: "mouse_move", ...toFrame(e.clientX, e.clientY) });

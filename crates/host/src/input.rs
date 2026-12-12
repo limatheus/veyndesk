@@ -31,11 +31,12 @@ pub fn spawn_input(
     shared: Arc<Shared>,
     out: UnboundedSender<Outgoing>,
     clipboard_sessions: Arc<Mutex<HashSet<u32>>>,
+    cursor_sessions: Arc<Mutex<HashSet<u32>>>,
 ) -> mpsc::Sender<InputCmd> {
     let (tx, rx) = mpsc::channel::<InputCmd>();
     std::thread::Builder::new()
         .name("veyndesk-input".into())
-        .spawn(move || input_loop(rx, shared, out, clipboard_sessions))
+        .spawn(move || input_loop(rx, shared, out, clipboard_sessions, cursor_sessions))
         .expect("spawn input thread");
     tx
 }
@@ -45,6 +46,7 @@ fn input_loop(
     shared: Arc<Shared>,
     out: UnboundedSender<Outgoing>,
     clipboard_sessions: Arc<Mutex<HashSet<u32>>>,
+    cursor_sessions: Arc<Mutex<HashSet<u32>>>,
 ) {
     // Windows: move to the input desktop (UAC / lock screen) before injecting, when SYSTEM.
     let mut follower = DesktopFollower::new();
@@ -55,9 +57,11 @@ fn input_loop(
     let mut last_poll = Instant::now();
     let mut held_keys: HashSet<String> = HashSet::new();
     let mut held_buttons: HashSet<u8> = HashSet::new();
+    let mut pointer = PointerWatch::default();
 
     loop {
-        let cmd = rx.recv_timeout(crate::desktop::CHECK_EVERY);
+        let watching = !cursor_sessions.lock().unwrap().is_empty();
+        let cmd = rx.recv_timeout(if watching { POINTER_EVERY } else { crate::desktop::CHECK_EVERY });
 
         if follower.follow().is_some() {
             // `SendInput` targets the calling thread's desktop; rebuild enigo on the new one.
@@ -81,6 +85,20 @@ fn input_loop(
                             let _ = out.send(Outgoing::Text(serde_json::to_string(&m).unwrap()));
                         }
                     }
+                }
+            }
+        }
+
+        // Host → viewer pointer position (the captured image has no cursor).
+        if watching && pointer.last_poll.is_none_or(|t| t.elapsed() >= POINTER_EVERY) {
+            pointer.last_poll = Some(Instant::now());
+            if let Some(Ok(loc)) = enigo.as_ref().map(|e| e.location()) {
+                let sessions: HashSet<u32> = cursor_sessions.lock().unwrap().clone();
+                let pos = pointer_in_frame(loc, &shared);
+                for sid in pointer.updates(pos, &sessions) {
+                    let (x, y, visible) = pos;
+                    let m = HostToServer::ToViewer { sid, msg: HostEvent::Cursor { x, y, visible } };
+                    let _ = out.send(Outgoing::Text(serde_json::to_string(&m).unwrap()));
                 }
             }
         }
@@ -150,7 +168,8 @@ fn input_loop(
                     | ViewerInput::FileStart { .. }
                     | ViewerInput::FileChunk { .. }
                     | ViewerInput::FileEnd { .. }
-                    | ViewerInput::FileCancel { .. } => Ok(()),
+                    | ViewerInput::FileCancel { .. }
+                    | ViewerInput::CursorUpdates { .. } => Ok(()),
                 };
                 if let Err(e) = r {
                     debug!("input error: {e}");
@@ -172,6 +191,41 @@ fn new_enigo() -> Option<Enigo> {
 
 fn dir(down: bool) -> Direction {
     if down { Direction::Press } else { Direction::Release }
+}
+
+/// How often the pointer is checked while a viewer wants it (only changes are sent).
+const POINTER_EVERY: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct PointerWatch {
+    last_poll: Option<Instant>,
+    last: Option<(i32, i32, bool)>,
+    told: HashSet<u32>,
+}
+
+impl PointerWatch {
+    /// Sessions to send `pos` to: everyone when it changed, else only sessions that haven't
+    /// been told yet (just subscribed).
+    fn updates(&mut self, pos: (i32, i32, bool), sessions: &HashSet<u32>) -> Vec<u32> {
+        self.told.retain(|s| sessions.contains(s));
+        let changed = self.last != Some(pos);
+        self.last = Some(pos);
+        let to: Vec<u32> = sessions.iter().copied().filter(|s| changed || !self.told.contains(s)).collect();
+        self.told.extend(to.iter().copied());
+        to
+    }
+}
+
+/// Screen point (input coordinates) → pixel in the captured frame: the inverse of the
+/// `MouseMove` mapping. Off the shared monitor → not visible.
+fn pointer_in_frame((lx, ly): (i32, i32), shared: &Shared) -> (i32, i32, bool) {
+    let (ox, oy) = *shared.origin.lock().unwrap();
+    let (w, h) = *shared.size.lock().unwrap();
+    let s = Some(*shared.scale.lock().unwrap()).filter(|s| *s > 0.0).unwrap_or(1.0);
+    let x = ((lx - ox) as f32 * s).round() as i32;
+    let y = ((ly - oy) as f32 * s).round() as i32;
+    let visible = x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
+    (x, y, visible)
 }
 
 fn map_button(b: u8) -> Button {
@@ -380,5 +434,37 @@ mod tests {
         assert_eq!(super::code_to_vk("Digit7"), Some(0x37));
         assert_eq!(super::code_to_vk("F12"), Some(0x7B));
         assert_eq!(super::code_to_vk("Numpad5"), Some(0x65));
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_maps_back_to_frame_pixels() {
+        let shared = Shared::default();
+        *shared.origin.lock().unwrap() = (1920, 0); // second monitor
+        *shared.size.lock().unwrap() = (3600, 2338);
+        *shared.scale.lock().unwrap() = 2.0; // Retina: 2 px per point
+        assert_eq!(pointer_in_frame((1920 + 100, 50), &shared), (200, 100, true));
+        assert!(!pointer_in_frame((100, 50), &shared).2, "on the other monitor");
+        assert!(!pointer_in_frame((1920 + 1800, 0), &shared).2, "right edge is outside");
+    }
+
+    #[test]
+    fn only_changes_and_new_viewers_are_told() {
+        let mut w = PointerWatch::default();
+        let one: HashSet<u32> = [1].into();
+        let both: HashSet<u32> = [1, 2].into();
+        assert_eq!(w.updates((5, 5, true), &one), vec![1]);
+        assert_eq!(w.updates((5, 5, true), &one), Vec::<u32>::new(), "unchanged");
+        assert_eq!(w.updates((5, 5, true), &both), vec![2], "new subscriber gets the position");
+        let mut moved = w.updates((6, 5, true), &both);
+        moved.sort();
+        assert_eq!(moved, vec![1, 2]);
+        // A viewer that left and came back is told again.
+        assert_eq!(w.updates((6, 5, true), &one), Vec::<u32>::new());
+        assert_eq!(w.updates((6, 5, true), &both), vec![2]);
     }
 }
